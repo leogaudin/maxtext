@@ -103,6 +103,8 @@ MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(
         "qwen3.8-flash-next-mini",
     }
 )
+# Models whose layers cannot be scanned (Qwen3-VL: DeepStack injects visual features between individual layers).
+MODEL_SCAN_UNSUPPORTED: frozenset[str] = frozenset({"qwen3-vl-2b"})
 # Models whose own shard_map kernel supports sharded ragged_dot across EP/TP/compound FSDP.
 MODEL_SHARDED_RAGGED_DOT_SUPPORT: frozenset[str] = frozenset({"granite-3.0-1b-a400m", "granitemoe"})
 # Models whose `__call__` supports external paged `kv_caches` and `attention_metadata` for vLLM serving.

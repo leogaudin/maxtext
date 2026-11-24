@@ -295,9 +295,13 @@ def apply_scan(model: nnx.Module, *, param_scan_axis: int) -> nnx.Module:
 
 
 def maybe_apply_scan(model: nnx.Module, config) -> nnx.Module:
-  """Scans the model's layers when `config.scan_layers` is set."""
+  """Scans the model's layers when `config.scan_layers` is set; raises for models in `MODEL_SCAN_UNSUPPORTED`."""
   if not config.scan_layers:
     return model
+  from maxtext.m3.models import MODEL_SCAN_UNSUPPORTED  # pylint: disable=import-outside-toplevel  # avoids a cycle
+
+  if config.model_name in MODEL_SCAN_UNSUPPORTED:
+    raise ValueError(f"m3 {config.model_name} does not support layer scanning. Set scan_layers=false.")
   return apply_scan(model, param_scan_axis=config.param_scan_axis)
 
 

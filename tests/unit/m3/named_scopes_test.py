@@ -32,6 +32,7 @@ from maxtext.m3.models.qwen3.modeling_qwen3 import Qwen3MLP, create_qwen3_model
 def tiny_config(scan_layers=False):
   """Only the configuration consumed by the dense Qwen3 model."""
   return SimpleNamespace(
+      model_name="qwen3-0.6b",
       scan_layers=scan_layers,
       param_scan_axis=1,
       num_decoder_layers=3,
