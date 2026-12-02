@@ -998,6 +998,35 @@ def _stub_mesh_axes(q_axis="context"):
   return resolve
 
 
+@jax.tree_util.register_pytree_node_class
+class _FakeSplashKernel:
+  """Minimal pytree stub that records Tokamax Splash kernel inputs."""
+
+  def __init__(self, return_q: bool = False):
+    self.calls = []
+    self._return_q = return_q
+
+  def __call__(self, q, k, v, d, sinks=None, **kwargs):
+    del d, sinks
+    self.calls.append(
+        (
+            q.dtype,
+            k.dtype,
+            v.dtype,
+            {name: None if val is None else (val.dtype, val.shape) for name, val in kwargs.items()},
+        )
+    )
+    return q.astype(jnp.bfloat16) if self._return_q else jnp.zeros_like(q, dtype=jnp.bfloat16)
+
+  def tree_flatten(self):
+    return (), self
+
+  @classmethod
+  def tree_unflatten(cls, aux_data, children):
+    del children
+    return aux_data
+
+
 class BlockCausalMaskTest(unittest.TestCase):
   """Tests the shared dense and Splash block-causal masks."""
 
@@ -1038,6 +1067,7 @@ class BlockCausalMaskTest(unittest.TestCase):
       sa_qk_diag_skip=False,
       sa_sv_diag_skip=False,
       sa_qk_diag_grid=2,
+      **config_overrides,
   ):
     """Builds a minimal flash-attention operator for dispatch tests."""
     config = types.SimpleNamespace(
@@ -1079,6 +1109,8 @@ class BlockCausalMaskTest(unittest.TestCase):
         dq_reduction_steps=-1,
         local_sliding_window_size=4,
     )
+    for override_key, override_val in config_overrides.items():
+      setattr(config, override_key, override_val)
     device = types.SimpleNamespace(platform="cpu")
     mesh = types.SimpleNamespace(
         devices=np.asarray([device], dtype=object),
@@ -1364,6 +1396,222 @@ class BlockCausalMaskTest(unittest.TestCase):
         else:
           self.assertNotIn("qk_diag_skip", kw)
           self.assertNotIn("sv_diag_skip", kw)
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  def test_tpu_tokamax_splash_wires_quant_mode_flags(self):
+    query = jnp.ones((1, 16, 2, 8), dtype=jnp.bfloat16)
+    key = jnp.ones((1, 16, 2, 8), dtype=jnp.bfloat16)
+    op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_use_base2_exp=True,
+        use_max_logit_estimate=False,
+        shard_mode="auto",
+        debug_sharding=False,
+        sa_quant_mode="cast",
+        sa_fwd_pv_quant_mode="per_tensor",
+        sa_bwd_dq_quant_mode="per_axis",
+    )
+    op.mesh = Mesh(np.array(jax.devices()[:1]).reshape((1, 1, 1, 1)), ("data", "tensor", "context", "kv"))
+    fake_kernel = _FakeSplashKernel()
+
+    stub_qkv_spec = PartitionSpec("data", "tensor", "context", "kv")
+    with (
+        mock.patch.object(
+            AttentionOp,
+            "_logical_to_mesh_axes",
+            side_effect=lambda names: stub_qkv_spec if len(names) == 4 else PartitionSpec(*((None,) * len(names))),
+        ),
+        mock.patch.object(
+            attention_op.tokamax_splash_kernel,
+            "make_splash_mha",
+            return_value=fake_kernel,
+        ) as make_splash_mha,
+        mock.patch.object(jax, "shard_map", wraps=jax.shard_map) as shard_map_mock,
+    ):
+      out, _ = op.tpu_flash_attention(query, key, key, decoder_segment_ids=None)
+
+    self.assertEqual(out.shape, query.shape)
+    reduced_qkv_spec = PartitionSpec(None, "tensor", "context", "kv")
+    reduced_tensor_spec = PartitionSpec(None, "tensor", None, None)
+    reduced_axis_spec = PartitionSpec(None, "tensor", None, "kv")
+    self.assertEqual(
+        shard_map_mock.call_args.kwargs["in_specs"][-9:],
+        (
+            None,
+            None,
+            reduced_tensor_spec,
+            reduced_qkv_spec,
+            None,
+            reduced_qkv_spec,
+            reduced_axis_spec,
+            reduced_qkv_spec,
+            None,
+        ),
+    )
+    sa_config = make_splash_mha.call_args.kwargs["config"]
+    qs_enum = attention_op.tokamax_splash_kernel.QuantizationStrategy
+    self.assertTrue(sa_config.q_prescaled_log2e)
+    self.assertEqual(sa_config.quant_config.p_fwd, qs_enum.PER_TENSOR)
+    self.assertEqual(sa_config.quant_config.p_bwd, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.do_dp, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.do_dv, qs_enum.CAST)
+    self.assertEqual(sa_config.quant_config.ds_dq, qs_enum.PER_AXIS)
+    self.assertEqual(sa_config.quant_config.ds_dk, qs_enum.CAST)
+    self.assertEqual(len(fake_kernel.calls), 1)
+    q_dtype, k_dtype, v_dtype, kw_info = fake_kernel.calls[0]
+    self.assertEqual(q_dtype, jnp.float8_e4m3fn)
+    self.assertEqual(k_dtype, jnp.float8_e4m3fn)
+    self.assertEqual(v_dtype, jnp.float8_e4m3fn)
+    self.assertIsNone(kw_info["q_scales"])
+    self.assertIsNone(kw_info["k_scales"])
+    self.assertEqual(kw_info["v_scales"], (jnp.bfloat16, (2, 1, 1)))
+    self.assertEqual(kw_info["q_dk"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq_scales"], (jnp.bfloat16, (2, 1, 8)))
+    self.assertEqual(kw_info["v_dp"], (jnp.float8_e4m3fn, (2, 16, 8)))
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  def test_tpu_tokamax_splash_quantized_fwd_unquantized_bwd(self):
+    query = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    key = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_use_base2_exp=True,
+        use_max_logit_estimate=False,
+        shard_mode="auto",
+        debug_sharding=False,
+        sa_quant_mode="unquantized",
+        sa_fwd_qk_quant_mode="per_axis",
+        sa_fwd_pv_quant_mode="per_axis",
+    )
+    op.mesh = Mesh(jax.devices()[:1], ["context"])
+    fake_kernel = _FakeSplashKernel()
+
+    with (
+        mock.patch.object(
+            AttentionOp, "_logical_to_mesh_axes", side_effect=lambda names: PartitionSpec(*((None,) * len(names)))
+        ),
+        mock.patch.object(attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=fake_kernel),
+    ):
+      op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+
+    self.assertEqual(len(fake_kernel.calls), 1)
+    q_dtype, k_dtype, v_dtype, kw_info = fake_kernel.calls[0]
+    self.assertEqual((q_dtype, k_dtype, v_dtype), (jnp.float8_e4m3fn, jnp.float8_e4m3fn, jnp.float8_e4m3fn))
+    self.assertEqual(kw_info["q_scales"], (jnp.bfloat16, (2, 16, 1)))
+    self.assertEqual(kw_info["k_scales"], (jnp.bfloat16, (2, 16, 1)))
+    self.assertEqual(kw_info["v_scales"], (jnp.bfloat16, (2, 1, 8)))
+    self.assertEqual(kw_info["q_dk"], (jnp.bfloat16, (2, 16, 8)))
+    self.assertEqual(kw_info["k_dq"], (jnp.bfloat16, (2, 16, 8)))
+    self.assertEqual(kw_info["v_dp"], (jnp.bfloat16, (2, 16, 8)))
+    self.assertIsNone(kw_info["q_dk_scales"])
+    self.assertIsNone(kw_info["k_dq_scales"])
+    self.assertIsNone(kw_info["v_dp_scales"])
+
+  @unittest.skipUnless(
+      hasattr(attention_op.tokamax_splash_kernel, "SplashQuantConfig"),
+      "Requires Tokamax with SplashQuantConfig",
+  )
+  def test_tpu_tokamax_splash_prescales_log2e_after_q_dk(self):
+    query = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16) * 2.0
+    key = jnp.ones((2, 16, 2, 8), dtype=jnp.bfloat16)
+    op = self._make_flash_op(
+        attention_type=AttentionType.GLOBAL,
+        use_tokamax_splash=True,
+        sa_use_base2_exp=True,
+        sa_q_prescaled_log2e=True,
+        use_max_logit_estimate=False,
+        shard_mode="auto",
+        debug_sharding=False,
+        sa_quant_mode="unquantized",
+        sa_bwd_dk_quant_mode="per_axis",
+    )
+    op.mesh = Mesh(jax.devices()[:1], ["context"])
+    fake_kernel = _FakeSplashKernel(return_q=True)
+    orig_apply_quant = attention_op.tokamax_splash_kernel.base.apply_quantization
+    quant_inputs = []
+
+    def _wrapped_apply_quant(x, *args, **kwargs):
+      quant_inputs.append(np.asarray(x, np.float32))
+      return orig_apply_quant(x, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            AttentionOp, "_logical_to_mesh_axes", side_effect=lambda names: PartitionSpec(*((None,) * len(names)))
+        ),
+        mock.patch.object(attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=fake_kernel),
+        mock.patch.object(
+            attention_op.tokamax_splash_kernel.base, "apply_quantization", side_effect=_wrapped_apply_quant
+        ),
+    ):
+      out_train, _ = op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+      out_prefill, _ = op.tpu_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_PREFILL)
+
+    expected_scaled_q = (query.astype(jnp.float32) * np.log2(np.e)).astype(jnp.bfloat16)
+    np.testing.assert_allclose(np.asarray(out_train, np.float32), np.asarray(expected_scaled_q, np.float32), rtol=1e-2)
+    np.testing.assert_allclose(np.asarray(out_prefill, np.float32), np.asarray(expected_scaled_q, np.float32), rtol=1e-2)
+    self.assertEqual(len(quant_inputs), 1)
+    np.testing.assert_allclose(quant_inputs[0], np.asarray(jnp.transpose(query, (0, 2, 1, 3)), np.float32), rtol=1e-3)
+    self.assertEqual(len(fake_kernel.calls), 2)
+    self.assertEqual(fake_kernel.calls[0][3]["q_dk"], (jnp.float8_e4m3fn, (2, 16, 8)))
+    self.assertEqual(fake_kernel.calls[0][3]["q_dk_scales"], (jnp.bfloat16, (2, 1, 8)))
+    self.assertNotIn("q_dk", fake_kernel.calls[1][3])
+
+  def test_tpu_halo_flash_attention_prescales_log2e(self):
+    query = jnp.ones((1, 256, 2, 8), dtype=jnp.bfloat16) * 2.0
+    key = jnp.ones((1, 256, 2, 8), dtype=jnp.bfloat16)
+    expected_scaled_q = (query.astype(jnp.float32) * np.log2(np.e)).astype(jnp.bfloat16)
+    block_names = ("q", "kv", "kv_compute", "q_dkv", "kv_dkv", "kv_dkv_compute", "q_dq", "kv_dq")
+    for local_use_base2_exp in (True, False):
+      with self.subTest(local_use_base2_exp=local_use_base2_exp):
+        cfg = pyconfig.initialize(
+            [sys.argv[0], get_test_config_path()],
+            run_name="test_halo_log2e",
+            enable_checkpointing=False,
+            skip_jax_distributed_system=True,
+            per_device_batch_size=1.0,
+            attention="flash",
+            use_tokamax_splash=True,
+            sa_use_base2_exp=True,
+            sa_q_prescaled_log2e=True,
+            local_sa_use_base2_exp=local_use_base2_exp,
+            local_context_parallel_strategy="halo",
+            context_parallel_load_balance=False,
+            sliding_window_size=128,
+            max_target_length=256,
+            **{f"sa_block_{name}": 128 for name in block_names},
+        )
+        op = AttentionOp(
+            config=cfg,
+            mesh=Mesh(jax.devices()[:1], [cfg.context_sharding]),
+            attention_kernel="flash",
+            max_target_length=256,
+            num_query_heads=2,
+            num_kv_heads=2,
+            attention_type=AttentionType.LOCAL_SLIDING,
+            sliding_window_size=128,
+        )
+        fake_kernel = _FakeSplashKernel(return_q=True)
+        with (
+            mock.patch.object(
+                AttentionOp, "_logical_to_mesh_axes", side_effect=lambda names: PartitionSpec(*((None,) * len(names)))
+            ),
+            mock.patch.object(
+                attention_op.tokamax_splash_kernel, "make_splash_mha", return_value=fake_kernel
+            ) as make_splash_mha,
+        ):
+          out, _ = op.tpu_halo_flash_attention(query, key, key, decoder_segment_ids=None, model_mode=MODEL_MODE_TRAIN)
+        self.assertEqual(make_splash_mha.call_args.kwargs["config"].q_prescaled_log2e, local_use_base2_exp)
+        expected = expected_scaled_q if local_use_base2_exp else query
+        np.testing.assert_allclose(np.asarray(out, np.float32), np.asarray(expected, np.float32), rtol=1e-2)
 
   def _capture_splash_mask(self, op, query, q_axis="context"):
     """Runs `tpu_flash_attention` far enough to see which mask it built."""
@@ -9028,9 +9276,9 @@ class MLAAbsorbedMQATest(attention_test_util.MLATestBase):
       pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
 
   def test_incompatible_fp8_options(self):
-    """Asserts ValueError when use_mla_absorbed_mqa is combined with experimental fp8 quant (catching A7 / D6)."""
+    """Asserts ValueError when use_mla_absorbed_mqa is combined with splash quantization (catching A7 / D6)."""
     cfg_args = self.config_arguments.copy()
-    cfg_args.update({"use_mla_absorbed_mqa": True, "experimental_sa_quant_k_fp8": True})
+    cfg_args.update({"use_mla_absorbed_mqa": True, "sa_fwd_qk_quant_mode": "cast"})
     with self.assertRaisesRegex(ValueError, "incompatible with quantization or FP8"):
       pyconfig.initialize([sys.argv[0], get_test_config_path()], **cfg_args)
 
