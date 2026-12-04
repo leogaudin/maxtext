@@ -40,10 +40,15 @@ from huggingface_hub import snapshot_download
 import jax
 import jax.numpy as jnp
 from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING
-from maxtext.checkpoint_conversion.utils.utils import apply_hook_fns, print_peak_memory, print_ram_usage, validate_and_filter_param_map_keys
+from maxtext.checkpoint_conversion.utils.utils import (
+    apply_hook_fns,
+    print_peak_memory,
+    print_ram_usage,
+    torch_tensor_to_numpy,
+    validate_and_filter_param_map_keys,
+)
 from maxtext.m3.configs import config as config_lib
 from maxtext.utils import max_logging
-import ml_dtypes
 import numpy as np
 import orbax.checkpoint as ocp
 from safetensors import safe_open
@@ -231,17 +236,14 @@ def download_diffusers_components(
   return local_dir
 
 
-def _torch_tensor_to_numpy(tensor) -> np.ndarray:
-  if tensor.dtype == torch.bfloat16:  # No native numpy bfloat16: reinterpret the bits.
-    return tensor.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
-  return tensor.numpy()
-
-
 def _resolve_weight_norm_alias(key: str, available_keys) -> str:
   """Maps legacy `weight_g`/`weight_v` keys to PyTorch 2.x `parametrizations.weight.original{0,1}` when needed."""
   if key in available_keys:
     return key
-  for legacy, modern in ((".weight_g", ".parametrizations.weight.original0"), (".weight_v", ".parametrizations.weight.original1")):
+  for legacy, modern in (
+      (".weight_g", ".parametrizations.weight.original0"),
+      (".weight_v", ".parametrizations.weight.original1"),
+  ):
     if key.endswith(legacy):
       candidate = key[: -len(legacy)] + modern
       if candidate in available_keys:
@@ -281,7 +283,7 @@ class _SafetensorsReader:
       raise KeyError(f"Hugging Face key '{key}' not found in checkpoint.")
     with safe_open(self.key_to_file[resolved], framework="pt") as f:
       tensor = f.get_tensor(resolved)
-    return _torch_tensor_to_numpy(tensor)
+    return torch_tensor_to_numpy(tensor)
 
 
 class _PthReader:
@@ -298,7 +300,7 @@ class _PthReader:
     resolved = _resolve_weight_norm_alias(key, self.state_dict)
     if resolved not in self.state_dict:
       raise KeyError(f"Checkpoint key '{key}' not found in state dict.")
-    return _torch_tensor_to_numpy(self.state_dict[resolved].detach().cpu())
+    return torch_tensor_to_numpy(self.state_dict[resolved].detach().cpu())
 
 
 def _import_class(path: str):

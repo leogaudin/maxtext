@@ -181,6 +181,16 @@ def convert_jax_weight_to_numpy(weight: "jax.Array", dtype_str: None | str = Non
   return np_array.reshape(expected_shape)
 
 
+def torch_tensor_to_numpy(tensor) -> np.ndarray:
+  """Converts a CPU PyTorch tensor to a NumPy array, preserving bfloat16 via `ml_dtypes.bfloat16`."""
+  import ml_dtypes  # pylint: disable=import-outside-toplevel
+  import torch  # pylint: disable=import-outside-toplevel
+
+  if tensor.dtype == torch.bfloat16:  # No native numpy bfloat16: reinterpret the bits.
+    return tensor.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+  return tensor.numpy()
+
+
 def _process(hf_path, processed_slice, output_weights, current_hook_fns, hf_shape_map, save_dtype):
   """Applies hooks, converts a JAX slice to NumPy, and appends it to the output list, used in to_huggingface"""
   # --- Case 1: 1-to-N Splitting (hf_path is a tuple) ---

@@ -82,6 +82,29 @@ class TextEncoderConfig(BaseModel):
   text_encoder_logical_axis_rules: tuple = ()
 
 
+class ImageEncoderConfig(BaseModel):
+  """Image conditioning encoder configurations (e.g. CLIP vision tower for I2V)."""
+
+  model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+  # dtype of the I2V CLIP image encoder (Wan 2.1 I2V).
+  image_encoder_dtype: Any = "float32"
+  # Import path of the image encoder (e.g. Wan 2.1 I2V's CLIP vision tower). Set only for models with one; the
+  # pipeline loads the image encoder from the checkpoint exactly when this is set.
+  image_encoder_class: str = ""
+
+
+class AudioEncoderConfig(BaseModel):
+  """Audio conditioning encoder configurations (e.g. Wav2Vec2 tower for S2V)."""
+
+  model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+  # dtype of the S2V Wav2Vec2 audio encoder (Wan 2.2 S2V).
+  audio_encoder_dtype: Any = "float32"
+  # Import path of the audio encoder (e.g. Wan 2.2 S2V's Wav2Vec2 tower).
+  audio_encoder_class: str = ""
+
+
 class DiffusionTransformerConfig(TransformerConfig):
   """Diffusion Transformer (DiT) architecture and execution configurations extending base TransformerConfig."""
 
@@ -135,19 +158,10 @@ class DiffusionPipelineConfig(BaseModel):
   prompt_2: str = ""
   negative_prompt: str = ""
   prompt_file: str = ""
-  # I2V conditioning image: a local path or URL (anything `diffusers.utils.load_image` accepts). Empty for T2V.
+  # I2V / S2V conditioning image: a local path or URL (anything `diffusers.utils.load_image` accepts). Empty for T2V.
   image_path: str = ""
-  # dtype of the I2V CLIP image encoder (Wan 2.1 I2V).
-  image_encoder_dtype: Any = "float32"
-  # Import path of the image encoder (e.g. Wan 2.1 I2V's CLIP vision tower). Set only for models with one; the
-  # pipeline loads the image encoder from the checkpoint exactly when this is set.
-  image_encoder_class: str = ""
   # S2V conditioning audio: a local path or URL to a wav/audio file. Empty for T2V / I2V.
   audio_path: str = ""
-  # dtype of the S2V Wav2Vec2 audio encoder (Wan 2.2 S2V).
-  audio_encoder_dtype: Any = "float32"
-  # Import path of the audio encoder (e.g. Wan 2.2 S2V's Wav2Vec2 tower).
-  audio_encoder_class: str = ""
   # S2V multi-clip generation settings (matching `Wan-Video/Wan2.2` defaults).
   infer_frames: int = 80
   motion_frames: int = 73
@@ -192,5 +206,7 @@ class DiffusionConfig(BaseConfig):
   autoencoder: AutoencoderConfig = Field(default_factory=AutoencoderConfig)
   scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
   text_encoder: TextEncoderConfig = Field(default_factory=TextEncoderConfig)
+  image_encoder: ImageEncoderConfig = Field(default_factory=ImageEncoderConfig)
+  audio_encoder: AudioEncoderConfig = Field(default_factory=AudioEncoderConfig)
   transformer: DiffusionTransformerConfig = Field(default_factory=DiffusionTransformerConfig)
   pipeline: DiffusionPipelineConfig = Field(default_factory=DiffusionPipelineConfig)

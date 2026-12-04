@@ -22,6 +22,7 @@ supported_types: ['S2V']
 wan_transformer_pretrained_model_name_or_path: ${pretrained_model_name_or_path}
 
 # Modules (import paths) and their architecture.
+pipeline_class: maxtext.m3.diffuser_pipelines.wan_s2v_pipeline.WanS2VPipeline
 transformer_class: maxtext.m3.models.wan.transformer_wan_s2v.WanS2VModel
 vae_class: maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan
 audio_encoder_class: maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model
