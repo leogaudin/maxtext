@@ -148,7 +148,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
         self.assertEqual(cfg.pipeline.pipeline_class, wan_cls)
         self.assertEqual(cfg.pipeline.model_type, model_type)
         self.assertEqual(list(cfg.pipeline.supported_types), supported_types)
-        self.assertEqual(cfg.pipeline.image_encoder_class, image_encoder_class)
+        self.assertEqual(cfg.image_encoder.image_encoder_class, image_encoder_class)
         if model_type == "I2V":
           self.assertTrue(cfg.pipeline.image_path)
         else:

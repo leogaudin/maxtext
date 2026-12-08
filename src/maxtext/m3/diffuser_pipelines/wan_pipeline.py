@@ -604,11 +604,11 @@ class WanPipeline(DiffusionPipeline):
     The encoder runs in `image_encoder_dtype` (float32 by default, like the text encoder) at `Precision.HIGHEST`.
     """
     image_processor = CLIPImageProcessor.from_pretrained(
-        config.pretrained_model_name_or_path, subfolder="image_processor"
+        config.pipeline.pretrained_model_name_or_path, subfolder="image_processor"
     )
 
     ie_params, ie_config = _restored_component(restored_checkpoint, "image_encoder", CLIPVisionModel)
-    dtype = jnp.dtype(config.image_encoder_dtype)
+    dtype = jnp.dtype(config.image_encoder.image_encoder_dtype)
 
     def create_model(rngs: nnx.Rngs):
       return CLIPVisionModel(
@@ -1033,12 +1033,12 @@ class WanPipeline(DiffusionPipeline):
       )
       # The model yml declares an image encoder (Wan 2.1 I2V: `image_encoder_class`); T2V ymls don't. A checkpoint
       # without `image_encoder_state` then fails in `_restored_component` instead of silently skipping the encoder.
-      if config.pipeline.image_encoder_class:
+      if config.image_encoder.image_encoder_class:
         max_logging.log("Loading Image Processor and Image Encoder")
         (
             components["image_processor"],
             components["image_encoder"],
-        ) = cls.load_image_encoder(mesh=mesh, rngs=rngs, config=config.pipeline, restored_checkpoint=restored_checkpoint)
+        ) = cls.load_image_encoder(mesh=mesh, rngs=rngs, config=config, restored_checkpoint=restored_checkpoint)
 
     if load_scheduler:
       components["scheduler"], components["scheduler_state"] = cls.load_scheduler(

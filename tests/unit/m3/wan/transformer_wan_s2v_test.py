@@ -162,20 +162,20 @@ def test_wan_s2v_param_mapping_coverage():
 
 def test_wan_s2v_config_and_pipeline_registration():
   yml_path = os.path.join("src", "maxtext", "m3", "models", "wan", "configs", "wan2.2-s2v-14b.yml")
-  cfg = config_lib.initialize(["x", yml_path, "num_repeat=2"], unittest=True)
-  assert cfg.model_name == "wan2.2-s2v"
-  assert cfg.pipeline_class == "maxtext.m3.diffuser_pipelines.wan_s2v_pipeline.WanS2VPipeline"
-  assert cfg.model_type == "S2V"
-  assert cfg.supported_types == ["S2V"]
-  assert cfg.audio_encoder_class == "maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model"
-  assert cfg.audio_encoder_dtype == jnp.float32
-  assert cfg.num_repeat == 2  # S2V-specific YAML/CLI extra field preserved via extra="allow"
+  cfg = config_lib.initialize(["x", yml_path, "pipeline.num_repeat=2"], unittest=True)
+  assert cfg.pipeline.model_name == "wan2.2-s2v"
+  assert cfg.pipeline.pipeline_class == "maxtext.m3.diffuser_pipelines.wan_s2v_pipeline.WanS2VPipeline"
+  assert cfg.pipeline.model_type == "S2V"
+  assert cfg.pipeline.supported_types == ["S2V"]
+  assert cfg.audio_encoder.audio_encoder_class == "maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model"
+  assert cfg.audio_encoder.audio_encoder_dtype == jnp.float32
+  assert cfg.pipeline.num_repeat == 2  # S2V-specific YAML/CLI extra field preserved via extra="allow"
 
-  assert sample.get_pipeline_class(cfg) is WanS2VPipeline
+  assert sample.get_pipeline_class(cfg.pipeline) is WanS2VPipeline
 
-  cfg_t2v = config_lib.initialize(["x", yml_path, "model_type=T2V"], unittest=True)
+  cfg_t2v = config_lib.initialize(["x", yml_path, "pipeline.model_type=T2V"], unittest=True)
   with pytest.raises(NotImplementedError):
-    sample.get_pipeline_class(cfg_t2v)
+    sample.get_pipeline_class(cfg_t2v.pipeline)
 
   pipe = object.__new__(WanS2VPipeline)
   assert pipe._align_video_size(480, 832) == (448, 832)
@@ -302,7 +302,7 @@ def test_wan_s2v_validation_and_audio_cache():
     WanS2VModel(rngs=nnx.Rngs(0), **{**_TINY_S2V_CONFIG, "audio_inject_layers": [0, 5]})
 
   pipe = object.__new__(WanS2VPipeline)
-  pipe.config = SimpleNamespace(audio_path="tests/assets/test_audio.wav")
+  pipe.config = SimpleNamespace(pipeline=SimpleNamespace(audio_path="tests/assets/test_audio.wav"))
   pipe._conditioning_audio_cache = {}
   with mock.patch.object(
       wan_s2v_pipeline, "load_conditioning_audio", wraps=wan_s2v_pipeline.load_conditioning_audio

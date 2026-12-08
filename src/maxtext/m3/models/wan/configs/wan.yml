@@ -26,7 +26,7 @@ pipeline:
   prompt_file: ""
   negative_prompt: "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, overall gray, worst quality, low quality, JPEG compression residue, ugly, incomplete, extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, still picture, messy background, three legs, many people in the background, walking backwards"
   image_path: ""
-  image_encoder_class: ""
+  audio_path: ""
   do_classifier_free_guidance: True
   num_frames: 81
   # Cache optimizations
@@ -178,6 +178,14 @@ text_encoder:
     ["activation_length", null],
     ["activation_embed", null],
   ]
+
+image_encoder:
+  image_encoder_class: ""
+  image_encoder_dtype: "float32"
+
+audio_encoder:
+  audio_encoder_class: ""
+  audio_encoder_dtype: "float32"
 
 scheduler:
   scheduler_type: "unipc_multistep"

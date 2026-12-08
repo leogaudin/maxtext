@@ -632,6 +632,10 @@ class WanS2VModel(nnx.Module):
       precision: Optional[jax.lax.Precision] = None,
       attention: str = "dot_product",
       mask_padding_tokens: bool = True,
+      use_base2_exp: bool = False,
+      use_experimental_scheduler: bool = False,
+      ulysses_shards: int = -1,
+      ulysses_attention_chunks: int = 1,
       attention_config: Optional[dict] = None,
   ):
     if adain_mode != "attn_norm":
@@ -658,10 +662,10 @@ class WanS2VModel(nnx.Module):
     self.rope_max_seq_len = rope_max_seq_len
 
     attention_config = {
-        "use_base2_exp": False,
-        "use_experimental_scheduler": False,
-        "ulysses_shards": -1,
-        "ulysses_attention_chunks": 1,
+        "use_base2_exp": use_base2_exp,
+        "use_experimental_scheduler": use_experimental_scheduler,
+        "ulysses_shards": ulysses_shards,
+        "ulysses_attention_chunks": ulysses_attention_chunks,
         **(attention_config or {}),
     }
 

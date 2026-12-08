@@ -52,7 +52,6 @@ from maxtext.m3.models.wan import (
     Wav2Vec2Model,
 )
 from maxtext.m3.models.wan.audio_encoder_wan import get_audio_embed_bucket_fps, linear_interpolation
-from maxtext.m3.models.wan.utils_wan import get_flash_block_sizes, get_precision
 from maxtext.utils import max_logging
 import numpy as np
 from PIL import Image
@@ -214,29 +213,15 @@ def _create_sharded_s2v_transformer(
     restored_checkpoint,
 ) -> WanS2VModel:
   """Instantiates `WanS2VModel` on `mesh` and loads sharded params from `restored_checkpoint`."""
+  from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config  # pylint: disable=import-outside-toplevel
+
   params, model_config = _restored_component(restored_checkpoint, "transformer", WanS2VModel)
-  flash_block_sizes = get_flash_block_sizes(config)
-  attention_config = {
-      "use_base2_exp": config.use_base2_exp,
-      "use_experimental_scheduler": config.use_experimental_scheduler,
-      "ulysses_shards": config.ulysses_shards,
-      "ulysses_attention_chunks": config.ulysses_attention_chunks,
-  }
+  s2v_config = model_init_config(WanS2VModel, {**dict(config.transformer), **model_config})
+  s2v_config["dtype"] = config.transformer.activations_dtype
+  s2v_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
 
   def create_model(rngs: nnx.Rngs):
-    return WanS2VModel(
-        **model_config,
-        rngs=rngs,
-        flash_min_seq_length=config.flash_min_seq_length,
-        flash_block_sizes=flash_block_sizes,
-        sharding=WanSharding.from_rules(config.logical_axis_rules, WAN_MESH_AXES),
-        dtype=config.activations_dtype,
-        weights_dtype=config.weights_dtype,
-        precision=get_precision(config),
-        attention=config.attention,
-        mask_padding_tokens=config.mask_padding_tokens,
-        attention_config=attention_config,
-    )
+    return WanS2VModel(**s2v_config, rngs=rngs)
 
   model = nnx.eval_shape(create_model, rngs=rngs)
   graphdef, state, rest_of_state = nnx.split(model, nnx.Param, ...)
@@ -247,7 +232,7 @@ def _create_sharded_s2v_transformer(
     return cast_with_exclusion(
         path,
         np.asarray(x),
-        config.weights_dtype,
+        config.transformer.weights_dtype,
         extra_exclusions=WAN2_2_S2V_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS,
     )
 
@@ -301,24 +286,24 @@ class WanS2VPipeline(WanPipeline):
     self._conditioning_audio_cache = {}
 
   def _conditioning_audio(self) -> Optional[np.ndarray]:
-    """The S2V conditioning audio from `config.audio_path` (None when empty), loaded once per pipeline."""
-    audio_path = self.config.audio_path
+    """The S2V conditioning audio from `config.pipeline.audio_path` (None when empty), loaded once per pipeline."""
+    audio_path = self.config.pipeline.audio_path
     if audio_path and audio_path not in self._conditioning_audio_cache:
-      self._conditioning_audio_cache[audio_path] = load_conditioning_audio(self.config)
+      self._conditioning_audio_cache[audio_path] = load_conditioning_audio(self.config.pipeline)
     return self._conditioning_audio_cache.get(audio_path)
 
   @classmethod
-  def _resolve_subfolder(cls, config: DiffusionConfig, config_key: str, diffusers_name: str, native_default: str) -> str:
-    configured = getattr(config, config_key, "")
+  def _resolve_subfolder(cls, pipeline_config, config_key: str, diffusers_name: str, native_default: str) -> str:
+    configured = getattr(pipeline_config, config_key, "")
     if configured:
       return configured
-    repo = config.pretrained_model_name_or_path
+    repo = pipeline_config.pretrained_model_name_or_path
     if os.path.isdir(os.path.join(repo, diffusers_name)):
       return diffusers_name
     return native_default
 
   @classmethod
-  def load_tokenizer(cls, config: DiffusionConfig):
+  def load_tokenizer(cls, config):
     repo = config.pretrained_model_name_or_path
     subfolder = cls._resolve_subfolder(config, "tokenizer_subfolder", "tokenizer", _DEFAULT_S2V_TOKENIZER_SUBFOLDER)
     return AutoTokenizer.from_pretrained(repo, subfolder=subfolder)
@@ -331,13 +316,13 @@ class WanS2VPipeline(WanPipeline):
       config: DiffusionConfig,
       restored_checkpoint=None,
   ) -> Tuple[Wav2Vec2FeatureExtractor, Wav2Vec2Model]:
-    repo = config.pretrained_model_name_or_path
+    repo = config.pipeline.pretrained_model_name_or_path
     subfolder = cls._resolve_subfolder(
-        config, "audio_processor_subfolder", "audio_processor", _DEFAULT_S2V_AUDIO_PROCESSOR_SUBFOLDER
+        config.pipeline, "audio_processor_subfolder", "audio_processor", _DEFAULT_S2V_AUDIO_PROCESSOR_SUBFOLDER
     )
     audio_processor = Wav2Vec2FeatureExtractor.from_pretrained(repo, subfolder=subfolder)
     ae_params, ae_config = _restored_component(restored_checkpoint, "audio_encoder", Wav2Vec2Model)
-    dtype = jnp.dtype(config.audio_encoder_dtype)
+    dtype = jnp.dtype(config.audio_encoder.audio_encoder_dtype)
 
     def create_model(rngs: nnx.Rngs):
       return Wav2Vec2Model(
@@ -388,7 +373,7 @@ class WanS2VPipeline(WanPipeline):
     rngs = components["rngs"]
     audio_processor, audio_encoder = (
         cls.load_audio_encoder(mesh, rngs, config, restored_checkpoint)
-        if config.audio_encoder_class and restored_checkpoint is not None
+        if config.audio_encoder.audio_encoder_class and restored_checkpoint is not None
         else (None, None)
     )
     with jax.set_mesh(mesh):
@@ -463,7 +448,9 @@ class WanS2VPipeline(WanPipeline):
     # Concatenate all 25 layers: [25, T_50, 1024]
     feat = np.concatenate([np.asarray(h, dtype=np.float32) for h in hidden_states], axis=0)
     feat = linear_interpolation(feat, input_fps=50.0, output_fps=30.0)
-    bucket, num_repeat = get_audio_embed_bucket_fps(feat, fps=float(self.config.fps), batch_frames=infer_frames, m=0)
+    bucket, num_repeat = get_audio_embed_bucket_fps(
+        feat, fps=float(self.config.pipeline.fps), batch_frames=infer_frames, m=0
+    )
     # [T_total, 25, 1024] -> [1, 25, 1024, T_total]
     audio_emb = np.transpose(bucket[None, ...], (0, 2, 3, 1))
     return audio_emb, num_repeat
@@ -502,16 +489,16 @@ class WanS2VPipeline(WanPipeline):
       prompt = [prompt]
     batch_size = len(prompt)
     if negative_prompt is None:
-      negative_prompt = [self.config.negative_prompt] * batch_size
+      negative_prompt = [self.config.pipeline.negative_prompt] * batch_size
     elif isinstance(negative_prompt, str):
       negative_prompt = [negative_prompt] * batch_size
 
-    raw_infer_frames = infer_frames or getattr(self.config, "infer_frames", 80) or num_frames
-    motion_frames = int(getattr(self.config, "motion_frames", 73))
+    raw_infer_frames = infer_frames or getattr(self.config.pipeline, "infer_frames", 80) or num_frames
+    motion_frames = int(getattr(self.config.pipeline, "motion_frames", 73))
     lat_h, lat_w = height // self.vae_scale_factor_spatial, width // self.vae_scale_factor_spatial
 
     # 1. Encode text and audio
-    dtype = self.config.activations_dtype
+    dtype = self.config.transformer.activations_dtype
     prompt_embeds, negative_prompt_embeds = self.encode_prompt(prompt=prompt, negative_prompt=negative_prompt)
     prompt_embeds = prompt_embeds.astype(dtype)
     negative_prompt_embeds = negative_prompt_embeds.astype(dtype)
@@ -519,14 +506,14 @@ class WanS2VPipeline(WanPipeline):
     if raw_infer_frames % 4 != 0:
       raw_infer_frames = max(4, (raw_infer_frames // 4) * 4)
     audio_emb_np, max_clips = self.encode_audio(audio, infer_frames=raw_infer_frames)
-    requested_repeat = getattr(self.config, "num_repeat", 0) if num_repeat is None else num_repeat
-    init_first_frame = bool(getattr(self.config, "init_first_frame", False))
+    requested_repeat = getattr(self.config.pipeline, "num_repeat", 0) if num_repeat is None else num_repeat
+    init_first_frame = bool(getattr(self.config.pipeline, "init_first_frame", False))
     infer_frames, lat_motion_frames, lat_target_frames, target_repeat, drop_first_motion = _s2v_clip_frame_counts(
         infer_frames=raw_infer_frames,
         motion_frames=motion_frames,
         max_clips=max_clips,
         num_repeat=requested_repeat,
-        drop_first_motion=bool(getattr(self.config, "drop_first_motion", True)),
+        drop_first_motion=bool(getattr(self.config.pipeline, "drop_first_motion", True)),
         init_first_frame=init_first_frame,
     )
     audio_emb = jnp.asarray(np.repeat(audio_emb_np, batch_size, axis=0), dtype=dtype)
@@ -554,7 +541,7 @@ class WanS2VPipeline(WanPipeline):
     # 3. Autoregressive clip generation loop
     for r in range(target_repeat):
       latents = jax.random.normal(
-          jax.random.key(self.config.seed + r),
+          jax.random.key(self.config.trainer.seed + r),
           (batch_size, self.transformer.in_channels, lat_target_frames, lat_h, lat_w),
           dtype=jnp.float32,
       )
