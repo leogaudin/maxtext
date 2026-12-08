@@ -24,6 +24,8 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from maxtext.checkpoint_conversion.utils.param_mapping import WAN2_2_S2V_HF_TO_MAXTEXT
+from maxtext.inference import aot_cache
 from maxtext.m3.configs.diffusers_config import DiffusionConfig
 from maxtext.m3.diffuser_pipelines.pipeline_utils import (
     _restored_component,
@@ -31,7 +33,6 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import (
 )
 from maxtext.m3.diffuser_pipelines.wan_pipeline import (
     WanPipeline,
-    _is_cast_excluded,
     cast_with_exclusion,
     put_params_into_state,
     state_shardings,
@@ -89,18 +90,41 @@ _DEFAULT_S2V_SCHEDULER_CONFIG = {
 # FramePackMotioner's 4x conv has spatial stride 8 on VAE latents (stride 8 on pixels) -> pixel multiple of 64.
 _S2V_SPATIAL_DIVISOR = 64
 
-# S2V-specific transformer params kept in float32 (mirrors WAN2_2_S2V_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS).
-_S2V_CAST_EXCLUSION_KEYWORDS = ("causal_audio_encoder", "adain", "time_embedder", "time_proj")
+# Default subfolders for native `Wan-AI/Wan2.2-S2V-14B` repos (overridable via config).
+_DEFAULT_S2V_TOKENIZER_SUBFOLDER = "google/umt5-xxl"
+_DEFAULT_S2V_AUDIO_PROCESSOR_SUBFOLDER = WAN2_2_S2V_HF_TO_MAXTEXT.NATIVE_COMPONENT_LAYOUT["audio_encoder"]["subfolder"]
 
 
-@jax.jit
+def _s2v_clip_frame_counts(
+    infer_frames: int,
+    motion_frames: int,
+    max_clips: int,
+    num_repeat: Optional[int],
+    drop_first_motion: bool,
+    init_first_frame: bool,
+) -> Tuple[int, int, int, int, bool]:
+  """Computes S2V clip frame counts: `(infer_frames, lat_motion_frames, lat_target_frames, target_repeat, drop_first)`."""
+  if infer_frames % 4 != 0:
+    rounded = max(4, (infer_frames // 4) * 4)
+    max_logging.log(f"`infer_frames` ({infer_frames}) must be divisible by 4; rounding to {rounded}.")
+    infer_frames = rounded
+  lat_motion_frames = (motion_frames + 3) // 4
+  lat_target_frames = (infer_frames + 3 + motion_frames) // 4 - lat_motion_frames
+  target_repeat = max_clips if (not num_repeat or num_repeat > max_clips) else num_repeat
+  effective_drop_first = False if init_first_frame else bool(drop_first_motion)
+  return infer_frames, lat_motion_frames, lat_target_frames, target_repeat, effective_drop_first
+
+
+@aot_cache.cached_jit
 def audio_encoder_forward_pass(graphdef, state, input_values: jax.Array) -> tuple[jax.Array, ...]:
   """Runs the NNX Wav2Vec2 audio encoder and returns all hidden states."""
   model = nnx.merge(graphdef, state)
-  return model(input_values, output_hidden_states=True).hidden_states
+  out = model(input_values, output_hidden_states=True)
+  # Wan2.2-S2V was trained with transformers<=4.51.3, whose last hidden state is taken after the final LayerNorm.
+  return out.hidden_states[:-1] + (out.last_hidden_state,)
 
 
-@jax.jit
+@aot_cache.cached_jit
 def _s2v_vae_decode_pass(graphdef, state, rest_of_state, latents: jax.Array) -> jax.Array:
   """Decodes denormalized latents to channel-first float32 `[B, 3, F, H, W]` in `[-1, 1]`."""
   wan_vae = nnx.merge(graphdef, state, rest_of_state)
@@ -113,7 +137,7 @@ def _s2v_vae_decode_pass(graphdef, state, rest_of_state, latents: jax.Array) -> 
   return video
 
 
-@partial(jax.jit, static_argnames=("motion_frames", "drop_motion_frames", "guidance_scale"))
+@partial(aot_cache.cached_jit, static_argnames=("motion_frames", "drop_motion_frames", "do_cfg"))
 def _s2v_denoise_step(
     graphdef,
     sharded_state,
@@ -128,6 +152,7 @@ def _s2v_denoise_step(
     audio_input: jax.Array,
     motion_frames: Tuple[int, int],
     drop_motion_frames: bool,
+    do_cfg: bool,
     guidance_scale: float,
 ) -> jax.Array:
   """One S2V denoising step (conditional + optional CFG unconditional)."""
@@ -135,7 +160,7 @@ def _s2v_denoise_step(
   dtype = prompt_embeds.dtype
   latents_in = latents.astype(dtype)
   bsz = latents_in.shape[0]
-  if guidance_scale > 1.0:
+  if do_cfg:
     # Batch [cond, uncond] along axis 0 so `ici_data_parallelism=2` runs both CFG branches in parallel.
     t_batch = jnp.broadcast_to(timestep, (bsz * 2,))
     noise_both = model(
@@ -219,11 +244,12 @@ def _create_sharded_s2v_transformer(
   state = dict(nnx.to_flat_state(state))
 
   def _cast_s2v(path, x):
-    x = np.asarray(x)
-    path_str = ".".join(str(k.key) if isinstance(k, jax.tree_util.DictKey) else str(k) for k in path).lower()
-    if _is_cast_excluded(path_str) or any(kw in path_str for kw in _S2V_CAST_EXCLUSION_KEYWORDS):
-      return x if x.dtype == np.dtype(jnp.float32) else x.astype(jnp.float32)
-    return cast_with_exclusion(path, x, config.weights_dtype)
+    return cast_with_exclusion(
+        path,
+        np.asarray(x),
+        config.weights_dtype,
+        extra_exclusions=WAN2_2_S2V_HF_TO_MAXTEXT.FP32_PARAM_KEYWORDS,
+    )
 
   params = jax.tree_util.tree_map_with_path(_cast_s2v, params)
   state = put_params_into_state(
@@ -282,10 +308,19 @@ class WanS2VPipeline(WanPipeline):
     return self._conditioning_audio_cache.get(audio_path)
 
   @classmethod
+  def _resolve_subfolder(cls, config: DiffusionConfig, config_key: str, diffusers_name: str, native_default: str) -> str:
+    configured = getattr(config, config_key, "")
+    if configured:
+      return configured
+    repo = config.pretrained_model_name_or_path
+    if os.path.isdir(os.path.join(repo, diffusers_name)):
+      return diffusers_name
+    return native_default
+
+  @classmethod
   def load_tokenizer(cls, config: DiffusionConfig):
     repo = config.pretrained_model_name_or_path
-    # Native `Wan-AI/Wan2.2-S2V-14B` puts the UMT5 tokenizer under `google/umt5-xxl`.
-    subfolder = "tokenizer" if os.path.isdir(os.path.join(repo, "tokenizer")) else "google/umt5-xxl"
+    subfolder = cls._resolve_subfolder(config, "tokenizer_subfolder", "tokenizer", _DEFAULT_S2V_TOKENIZER_SUBFOLDER)
     return AutoTokenizer.from_pretrained(repo, subfolder=subfolder)
 
   @classmethod
@@ -297,8 +332,8 @@ class WanS2VPipeline(WanPipeline):
       restored_checkpoint=None,
   ) -> Tuple[Wav2Vec2FeatureExtractor, Wav2Vec2Model]:
     repo = config.pretrained_model_name_or_path
-    subfolder = (
-        "audio_processor" if os.path.isdir(os.path.join(repo, "audio_processor")) else "wav2vec2-large-xlsr-53-english"
+    subfolder = cls._resolve_subfolder(
+        config, "audio_processor_subfolder", "audio_processor", _DEFAULT_S2V_AUDIO_PROCESSOR_SUBFOLDER
     )
     audio_processor = Wav2Vec2FeatureExtractor.from_pretrained(repo, subfolder=subfolder)
     ae_params, ae_config = _restored_component(restored_checkpoint, "audio_encoder", Wav2Vec2Model)
@@ -449,7 +484,9 @@ class WanS2VPipeline(WanPipeline):
       return_trace: bool = False,
       **unused_kwargs,
   ):
-    del unused_kwargs
+    for flag in ("use_cfg_cache", "use_magcache", "use_kv_cache"):
+      if unused_kwargs.get(flag):
+        raise NotImplementedError(f"WanS2VPipeline does not support {flag}=True.")
     trace = {}
     t_total = time.perf_counter()
 
@@ -469,14 +506,8 @@ class WanS2VPipeline(WanPipeline):
     elif isinstance(negative_prompt, str):
       negative_prompt = [negative_prompt] * batch_size
 
-    infer_frames = infer_frames or self.config.infer_frames or num_frames
-    if infer_frames % 4 != 0:
-      rounded = max(4, (infer_frames // 4) * 4)
-      max_logging.log(f"`infer_frames` ({infer_frames}) must be divisible by 4; rounding to {rounded}.")
-      infer_frames = rounded
-    motion_frames = int(self.config.motion_frames)
-    lat_motion_frames = (motion_frames + 3) // 4
-    lat_target_frames = (infer_frames + 3 + motion_frames) // 4 - lat_motion_frames
+    raw_infer_frames = infer_frames or getattr(self.config, "infer_frames", 80) or num_frames
+    motion_frames = int(getattr(self.config, "motion_frames", 73))
     lat_h, lat_w = height // self.vae_scale_factor_spatial, width // self.vae_scale_factor_spatial
 
     # 1. Encode text and audio
@@ -485,10 +516,19 @@ class WanS2VPipeline(WanPipeline):
     prompt_embeds = prompt_embeds.astype(dtype)
     negative_prompt_embeds = negative_prompt_embeds.astype(dtype)
 
-    audio_emb_np, max_clips = self.encode_audio(audio, infer_frames=infer_frames)
-    target_repeat = self.config.num_repeat if num_repeat is None else num_repeat
-    if not target_repeat or target_repeat > max_clips:
-      target_repeat = max_clips
+    if raw_infer_frames % 4 != 0:
+      raw_infer_frames = max(4, (raw_infer_frames // 4) * 4)
+    audio_emb_np, max_clips = self.encode_audio(audio, infer_frames=raw_infer_frames)
+    requested_repeat = getattr(self.config, "num_repeat", 0) if num_repeat is None else num_repeat
+    init_first_frame = bool(getattr(self.config, "init_first_frame", False))
+    infer_frames, lat_motion_frames, lat_target_frames, target_repeat, drop_first_motion = _s2v_clip_frame_counts(
+        infer_frames=raw_infer_frames,
+        motion_frames=motion_frames,
+        max_clips=max_clips,
+        num_repeat=requested_repeat,
+        drop_first_motion=bool(getattr(self.config, "drop_first_motion", True)),
+        init_first_frame=init_first_frame,
+    )
     audio_emb = jnp.asarray(np.repeat(audio_emb_np, batch_size, axis=0), dtype=dtype)
 
     # 2. Encode reference image and initial motion latents
@@ -497,9 +537,7 @@ class WanS2VPipeline(WanPipeline):
     ref_latents = self._vae_encode_normalized(ref_pixels).astype(dtype)
 
     videos_last_frames = jnp.zeros((batch_size, 3, motion_frames, height, width), dtype=jnp.float32)
-    drop_first_motion = bool(self.config.drop_first_motion)
-    if self.config.init_first_frame:
-      drop_first_motion = False
+    if init_first_frame:
       videos_last_frames = videos_last_frames.at[:, :, -6:, :, :].set(ref_pixels)
     motion_latents = self._vae_encode_normalized(videos_last_frames).astype(dtype)
     cond_latents = jnp.zeros((batch_size, self.transformer.cond_dim, lat_target_frames, lat_h, lat_w), dtype=dtype)
@@ -544,6 +582,7 @@ class WanS2VPipeline(WanPipeline):
               audio_input=audio_clip,
               motion_frames=(motion_frames, lat_motion_frames),
               drop_motion_frames=drop_motion,
+              do_cfg=bool(guidance_scale > 1.0),
               guidance_scale=float(guidance_scale),
           )
           latents, sched_state = self.scheduler.step(sched_state, noise_pred, t, latents).to_tuple()

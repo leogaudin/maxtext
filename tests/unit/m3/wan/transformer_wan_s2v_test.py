@@ -22,15 +22,23 @@ from unittest import mock
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from maxtext.checkpoint_conversion.to_maxtext_diffusers import _abstract_param_shapes, model_init_config
+from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
+    _PthReader,
+    _abstract_param_shapes,
+    model_init_config,
+)
 from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING, WAN2_2_S2V_HF_TO_MAXTEXT
 from maxtext.checkpoint_conversion.utils.utils import validate_and_filter_param_map_keys
 from maxtext.inference import sample
 from maxtext.m3.configs import config as config_lib
-from maxtext.m3.diffuser_pipelines import wan_s2v_pipeline
-from maxtext.m3.diffuser_pipelines.wan_s2v_pipeline import WanS2VPipeline
+from maxtext.m3.diffuser_pipelines import pipeline_utils, wan_s2v_pipeline
+from maxtext.m3.diffuser_pipelines.wan_s2v_pipeline import (
+    WanS2VPipeline,
+    _s2v_clip_frame_counts,
+    audio_encoder_forward_pass,
+)
 from maxtext.m3.models.wan import AutoencoderKLWan, UMT5EncoderModel, WanS2VModel, Wav2Vec2Model
-from maxtext.m3.models.wan.transformer_wan_s2v import _rope_precompute_np
+from maxtext.m3.models.wan.transformer_wan_s2v import _rope_precompute
 import numpy as np
 import pytest
 
@@ -60,8 +68,7 @@ _TINY_S2V_CONFIG = {
 }
 
 
-@pytest.mark.parametrize("drop_motion_frames", [True, False])
-def test_wan_s2v_forward_shapes(drop_motion_frames):
+def test_wan_s2v_forward_shapes():
   model = WanS2VModel(rngs=nnx.Rngs(0), **_TINY_S2V_CONFIG)
   b, f, h, w = 1, 2, 8, 8  # lat_h, lat_w divisible by 8 for FramePackMotioner 4x conv
   # motion_frames=(5, 2) + 8 audio frames = 13 -> conv2(s=2)->7 -> conv3(s=2)->4; 4 - 2 = 2 == f
@@ -73,23 +80,25 @@ def test_wan_s2v_forward_shapes(drop_motion_frames):
   cond = jnp.zeros((b, 16, f, h, w), dtype=jnp.float32)
   audio = jnp.ones((b, 5, 16, 8), dtype=jnp.float32)
 
-  @nnx.jit
-  def _forward(m):
-    return m(
-        hidden_states=hidden,
-        timestep=timestep,
-        encoder_hidden_states=text,
-        ref_latents=ref,
-        motion_latents=motion,
-        cond_states=cond,
-        audio_input=audio,
-        motion_frames=(5, 2),
-        drop_motion_frames=drop_motion_frames,
-    )
+  for drop_motion_frames in (True, False):
 
-  out = _forward(model)
-  assert out.shape == (b, 16, f, h, w)
-  assert np.all(np.isfinite(np.asarray(out)))
+    @nnx.jit
+    def _forward(m, drop=drop_motion_frames):
+      return m(
+          hidden_states=hidden,
+          timestep=timestep,
+          encoder_hidden_states=text,
+          ref_latents=ref,
+          motion_latents=motion,
+          cond_states=cond,
+          audio_input=audio,
+          motion_frames=(5, 2),
+          drop_motion_frames=drop,
+      )
+
+    out = _forward(model)
+    assert out.shape == (b, 16, f, h, w)
+    assert np.all(np.isfinite(np.asarray(out)))
 
 
 def test_wan_s2v_param_mapping_coverage():
@@ -147,21 +156,20 @@ def test_wan_s2v_param_mapping_coverage():
     matched = validate_and_filter_param_map_keys(pmap.keys(), set(target_shapes))
     assert set(matched) == set(target_shapes), f"Coverage mismatch for {comp}"
 
+  with pytest.raises(ValueError, match="scan_layers=True"):
+    WAN2_2_S2V_HF_TO_MAXTEXT.param_mapping("transformer", _TINY_S2V_CONFIG, scan_layers=True)
+
 
 def test_wan_s2v_config_and_pipeline_registration():
   yml_path = os.path.join("src", "maxtext", "m3", "models", "wan", "configs", "wan2.2-s2v-14b.yml")
-  cfg = config_lib.initialize(["x", yml_path], unittest=True)
+  cfg = config_lib.initialize(["x", yml_path, "num_repeat=2"], unittest=True)
   assert cfg.model_name == "wan2.2-s2v"
   assert cfg.pipeline_class == "maxtext.m3.diffuser_pipelines.wan_s2v_pipeline.WanS2VPipeline"
   assert cfg.model_type == "S2V"
   assert cfg.supported_types == ["S2V"]
   assert cfg.audio_encoder_class == "maxtext.m3.models.wan.audio_encoder_wan.Wav2Vec2Model"
   assert cfg.audio_encoder_dtype == jnp.float32
-  assert cfg.image_path == "https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/i2v_input.JPG"
-  assert cfg.audio_path == "https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/talk.wav"
-  assert cfg.height == 1024
-  assert cfg.width == 704
-  assert cfg.num_repeat == 0
+  assert cfg.num_repeat == 2  # S2V-specific YAML/CLI extra field preserved via extra="allow"
 
   assert sample.get_pipeline_class(cfg) is WanS2VPipeline
 
@@ -176,15 +184,117 @@ def test_wan_s2v_config_and_pipeline_registration():
     pipe.check_inputs(prompt="hi", height=512, width=832, image="img", audio=None)
   with pytest.raises(ValueError, match="image"):
     pipe.check_inputs(prompt="hi", height=512, width=832, image=None, audio=np.zeros(1600))
+  for flag in ("use_cfg_cache", "use_magcache", "use_kv_cache"):
+    with pytest.raises(NotImplementedError, match=flag):
+      pipe(prompt="hi", **{flag: True})
+
+  # Subfolder resolution honors config overrides and falls back to native layout defaults.
+  override_cfg = SimpleNamespace(
+      pretrained_model_name_or_path="org/custom-repo",
+      tokenizer_subfolder="custom/tok",
+      audio_processor_subfolder="custom/audio",
+  )
+  assert WanS2VPipeline._resolve_subfolder(override_cfg, "tokenizer_subfolder", "tokenizer", "google/umt5-xxl") == (
+      "custom/tok"
+  )
+  assert (
+      WanS2VPipeline._resolve_subfolder(
+          override_cfg, "audio_processor_subfolder", "audio_processor", "wav2vec2-large-xlsr-53-english"
+      )
+      == "custom/audio"
+  )
 
 
 def test_rope_precompute_negative_time_and_ref_grid():
   """Torch-free CI test: negative temporal RoPE uses complex conjugate of positive frequencies."""
-  pos = _rope_precompute_np([((1, 0, 0), (2, 2, 2), (1, 2, 2))], head_dim=24, max_seq_len=64)
-  neg = _rope_precompute_np([((-1, 0, 0), (0, 2, 2), (1, 2, 2))], head_dim=24, max_seq_len=64)
+  pos = np.asarray(_rope_precompute([((1, 0, 0), (2, 2, 2), (1, 2, 2))], head_dim=24, max_seq_len=64))
+  neg = np.asarray(_rope_precompute([((-1, 0, 0), (0, 2, 2), (1, 2, 2))], head_dim=24, max_seq_len=64))
   # Temporal RoPE occupies the first `d//2 - 2*(d//6) = 12 - 8 = 4` complex dims; spatial dims stay identical.
   np.testing.assert_allclose(neg[:, :4], np.conj(pos[:, :4]), atol=1e-6)
   np.testing.assert_allclose(neg[:, 4:], pos[:, 4:], atol=1e-6)
+
+
+def test_s2v_clip_frame_counts():
+  """Verifies S2V clip-loop frame math, auto-repeat capping, and init_first_frame override."""
+  infer_f, lat_mot, lat_tgt, repeat, drop_first = _s2v_clip_frame_counts(
+      infer_frames=80, motion_frames=73, max_clips=3, num_repeat=0, drop_first_motion=True, init_first_frame=False
+  )
+  assert (infer_f, lat_mot, lat_tgt, repeat, drop_first) == (80, 19, 20, 3, True)
+
+  # Non-multiple-of-4 infer_frames rounds down; num_repeat caps at max_clips; init_first_frame disables drop_first.
+  infer_f, lat_mot, lat_tgt, repeat, drop_first = _s2v_clip_frame_counts(
+      infer_frames=83, motion_frames=73, max_clips=2, num_repeat=5, drop_first_motion=True, init_first_frame=True
+  )
+  assert (infer_f, lat_mot, lat_tgt, repeat, drop_first) == (80, 19, 20, 2, False)
+
+
+def test_audio_encoder_forward_pass_uses_post_layernorm_last_state():
+  """Verifies `audio_encoder_forward_pass` feeds the post-LayerNorm `last_hidden_state` as the final state."""
+  model = Wav2Vec2Model(
+      rngs=nnx.Rngs(0),
+      hidden_size=16,
+      num_hidden_layers=2,
+      num_attention_heads=2,
+      intermediate_size=32,
+      conv_dim=(8,) * 7,
+      conv_kernel=(10, 3, 3, 3, 3, 2, 2),
+      conv_stride=(5, 2, 2, 2, 2, 2, 2),
+      num_conv_pos_embeddings=16,
+      num_conv_pos_embedding_groups=2,
+  )
+  graphdef, state = nnx.split(model)
+  wav = jnp.ones((1, 800), dtype=jnp.float32)
+  direct = model(wav, output_hidden_states=True)
+  states = audio_encoder_forward_pass(graphdef, state, wav)
+  assert len(states) == len(direct.hidden_states)
+  np.testing.assert_allclose(np.asarray(states[-1]), np.asarray(direct.last_hidden_state), atol=1e-5)
+
+
+def test_load_conditioning_audio_stdlib_wav_fallback(tmp_path):
+  """Verifies `.wav` loading works with stdlib `wave` when `soundfile` is unavailable."""
+  import builtins  # pylint: disable=import-outside-toplevel
+  import wave  # pylint: disable=import-outside-toplevel
+
+  wav_path = tmp_path / "tone.wav"
+  sr = 16000
+  pcm = (np.sin(np.linspace(0, 2 * np.pi, sr // 10, dtype=np.float32)) * 16000).astype("<i2")
+  with wave.open(str(wav_path), "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(sr)
+    wf.writeframes(pcm.tobytes())
+
+  real_import = builtins.__import__
+
+  def _block_soundfile(name, *args, **kwargs):
+    if name == "soundfile":
+      raise ImportError("soundfile blocked in test")
+    return real_import(name, *args, **kwargs)
+
+  with mock.patch("builtins.__import__", side_effect=_block_soundfile):
+    audio = pipeline_utils.load_conditioning_audio(SimpleNamespace(audio_path=str(wav_path)), sampling_rate=16000)
+  assert audio is not None and audio.dtype == np.float32 and audio.shape == (sr // 10,)
+  np.testing.assert_allclose(audio, pcm.astype(np.float32) / 32768.0, atol=1e-5)
+
+
+def test_pth_reader_loads_weights_and_aliases(tmp_path):
+  """Verifies `_PthReader` loads `.pth` state dicts and resolves PyTorch weight_norm aliases."""
+  torch = pytest.importorskip("torch")
+  pth_path = tmp_path / "weights.pth"
+  torch.save(
+      {
+          "layer.weight": torch.arange(6, dtype=torch.bfloat16).reshape(2, 3),
+          "conv.parametrizations.weight.original0": torch.ones((1, 1, 4), dtype=torch.float32),
+      },
+      pth_path,
+  )
+  reader = _PthReader(str(pth_path))
+  w = reader.get("layer.weight")
+  assert w.shape == (2, 3)
+  np.testing.assert_allclose(w.astype(np.float32), np.arange(6, dtype=np.float32).reshape(2, 3))
+  wg = reader.get("conv.weight_g")
+  assert wg.shape == (1, 1, 4)
+  np.testing.assert_allclose(wg, np.ones((1, 1, 4), dtype=np.float32))
 
 
 def test_wan_s2v_validation_and_audio_cache():

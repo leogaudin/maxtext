@@ -162,12 +162,6 @@ class DiffusionPipelineConfig(BaseModel):
   image_path: str = ""
   # S2V conditioning audio: a local path or URL to a wav/audio file. Empty for T2V / I2V.
   audio_path: str = ""
-  # S2V multi-clip generation settings (matching `Wan-Video/Wan2.2` defaults).
-  infer_frames: int = 80
-  motion_frames: int = 73
-  num_repeat: int = 1
-  drop_first_motion: bool = True
-  init_first_frame: bool = False
   do_classifier_free_guidance: bool = True
   height: int = 720
   width: int = 1280

@@ -36,6 +36,33 @@ def load_conditioning_image(config) -> Image.Image | None:
   return load_image(config.image_path) if config.image_path else None
 
 
+def _read_wav_stdlib(source) -> Tuple[np.ndarray, int]:
+  """Reads a PCM `.wav` file or bytes buffer using stdlib `wave` (no `soundfile` dependency)."""
+  import wave  # pylint: disable=import-outside-toplevel
+
+  with wave.open(source, "rb") as wf:
+    n_channels = wf.getnchannels()
+    sampwidth = wf.getsampwidth()
+    sr = wf.getframerate()
+    raw = wf.readframes(wf.getnframes())
+  if sampwidth == 1:
+    data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+  elif sampwidth == 2:
+    data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+  elif sampwidth == 3:
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+    padded = np.zeros((b.shape[0], 4), dtype=np.uint8)
+    padded[:, 1:] = b
+    data = (padded.view("<i4").ravel().astype(np.float32) / 256.0) / 8388608.0
+  elif sampwidth == 4:
+    data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+  else:
+    raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes.")
+  if n_channels > 1:
+    data = data.reshape(-1, n_channels)
+  return data, sr
+
+
 def load_conditioning_audio(config, sampling_rate: int = 16000) -> np.ndarray | None:
   """Loads mono float32 audio at `sampling_rate` Hz from `config.audio_path` (local path or URL), or None if empty."""
   audio_path = config.audio_path
@@ -44,19 +71,35 @@ def load_conditioning_audio(config, sampling_rate: int = 16000) -> np.ndarray | 
   import io  # pylint: disable=import-outside-toplevel
   import math  # pylint: disable=import-outside-toplevel
   import urllib.request  # pylint: disable=import-outside-toplevel
-  from scipy import signal  # pylint: disable=import-outside-toplevel
-  import soundfile as sf  # pylint: disable=import-outside-toplevel
 
   if audio_path.startswith(("http://", "https://")):
     with urllib.request.urlopen(audio_path) as resp:
-      data, sr = sf.read(io.BytesIO(resp.read()), dtype="float32")
+      source = io.BytesIO(resp.read())
   else:
-    data, sr = sf.read(audio_path, dtype="float32")
+    source = audio_path
+  try:
+    import soundfile as sf  # pylint: disable=import-outside-toplevel
+
+    data, sr = sf.read(source, dtype="float32")
+  except ImportError as exc:
+    try:
+      data, sr = _read_wav_stdlib(source)
+    except Exception as wav_exc:  # pylint: disable=broad-exception-caught
+      raise ImportError(
+          f"Could not decode {audio_path!r} with stdlib `wave` ({wav_exc}); install `soundfile` for non-PCM/non-WAV audio."
+      ) from exc
+
   if data.ndim > 1:
     data = np.mean(data, axis=-1)
   if sr != sampling_rate:
-    gcd = math.gcd(int(sr), int(sampling_rate))
-    data = signal.resample_poly(data, int(sampling_rate) // gcd, int(sr) // gcd).astype(np.float32)
+    try:
+      from scipy import signal  # pylint: disable=import-outside-toplevel
+
+      gcd = math.gcd(int(sr), int(sampling_rate))
+      data = signal.resample_poly(data, int(sampling_rate) // gcd, int(sr) // gcd).astype(np.float32)
+    except ImportError:
+      new_len = max(1, int(round(len(data) * sampling_rate / sr)))
+      data = np.interp(np.linspace(0, len(data) - 1, new_len), np.arange(len(data)), data).astype(np.float32)
   return np.asarray(data, dtype=np.float32)
 
 

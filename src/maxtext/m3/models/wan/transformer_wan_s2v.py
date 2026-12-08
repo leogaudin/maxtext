@@ -28,7 +28,6 @@ from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 from maxtext.common import common_types
 from maxtext.m3.core.sharding import Sharding
-import numpy as np
 
 # Reuse Wan's attention/FFN/norm/timestep primitives while keeping S2V in its own module (matching upstream
 # Wan2.2 `model_s2v.py` and diffusers' per-variant `transformer_wan_*.py` split): S2V adds audio/motion/FramePack
@@ -49,30 +48,30 @@ HEAD = common_types.HEAD
 D_KV = common_types.D_KV
 
 
-def _rope_params_np(max_seq_len: int, dim: int, theta: float = 10000.0) -> np.ndarray:
-  """Computes 1D complex rotary frequencies `(max_seq_len, dim // 2)` in float64."""
+def _rope_params(max_seq_len: int, dim: int, theta: float = 10000.0) -> jax.Array:
+  """Computes 1D complex rotary frequencies `(max_seq_len, dim // 2)` on-device in float32/complex64."""
   if dim % 2 != 0:
     raise ValueError(f"RoPE dim must be even, got {dim}.")
-  positions = np.arange(max_seq_len, dtype=np.float64)
-  inv_freq = 1.0 / np.power(theta, np.arange(0, dim, 2, dtype=np.float64) / dim)
-  angles = np.outer(positions, inv_freq)
-  return np.cos(angles) + 1j * np.sin(angles)
+  positions = jnp.arange(max_seq_len, dtype=jnp.float32)
+  inv_freq = 1.0 / jnp.power(jnp.float32(theta), jnp.arange(0, dim, 2, dtype=jnp.float32) / dim)
+  angles = jnp.outer(positions, inv_freq)
+  return jax.lax.complex(jnp.cos(angles), jnp.sin(angles))
 
 
-def _rope_precompute_np(
+def _rope_precompute(
     grids: Sequence[Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]],
     head_dim: int,
     max_seq_len: int = 1024,
-) -> np.ndarray:
-  """Precomputes 3D S2V complex rotary frequencies for arbitrary positive/negative/strided grids.
+) -> jax.Array:
+  """Computes 3D S2V complex rotary frequencies on-device for arbitrary positive/negative/strided grids.
 
   Matches `wan/modules/s2v/s2v_utils.py:rope_precompute`. Each entry of `grids` is
   `((f_o, h_o, w_o), (f, h, w), (t_f, t_h, t_w))`. Returns `(total_seq_len, head_dim // 2)` complex64.
   """
   d = head_dim
-  freqs_f = _rope_params_np(max_seq_len, d - 4 * (d // 6))
-  freqs_h = _rope_params_np(max_seq_len, 2 * (d // 6))
-  freqs_w = _rope_params_np(max_seq_len, 2 * (d // 6))
+  freqs_f = _rope_params(max_seq_len, d - 4 * (d // 6))
+  freqs_h = _rope_params(max_seq_len, 2 * (d // 6))
+  freqs_w = _rope_params(max_seq_len, 2 * (d // 6))
 
   parts = []
   for (f_o, h_o, w_o), (f, h, w), (t_f, t_h, t_w) in grids:
@@ -80,20 +79,20 @@ def _rope_precompute_np(
     if seq_f * seq_h * seq_w <= 0:
       continue
     if f_o >= 0:
-      f_sam = np.linspace(f_o, t_f + f_o - 1, seq_f).astype(int)
+      f_sam = jnp.linspace(f_o, t_f + f_o - 1, seq_f).astype(jnp.int32)
       f_part = freqs_f[f_sam]
     else:
-      f_sam = np.linspace(-f_o, -t_f - f_o + 1, seq_f).astype(int)
-      f_part = np.conj(freqs_f[f_sam])
-    h_sam = np.linspace(h_o, t_h + h_o - 1, seq_h).astype(int)
-    w_sam = np.linspace(w_o, t_w + w_o - 1, seq_w).astype(int)
+      f_sam = jnp.linspace(-f_o, -t_f - f_o + 1, seq_f).astype(jnp.int32)
+      f_part = jnp.conj(freqs_f[f_sam])
+    h_sam = jnp.linspace(h_o, t_h + h_o - 1, seq_h).astype(jnp.int32)
+    w_sam = jnp.linspace(w_o, t_w + w_o - 1, seq_w).astype(jnp.int32)
 
-    f_grid = np.broadcast_to(f_part[:, None, None, :], (seq_f, seq_h, seq_w, f_part.shape[-1]))
-    h_grid = np.broadcast_to(freqs_h[h_sam][None, :, None, :], (seq_f, seq_h, seq_w, freqs_h.shape[-1]))
-    w_grid = np.broadcast_to(freqs_w[w_sam][None, None, :, :], (seq_f, seq_h, seq_w, freqs_w.shape[-1]))
-    parts.append(np.concatenate([f_grid, h_grid, w_grid], axis=-1).reshape(seq_f * seq_h * seq_w, -1))
+    f_grid = jnp.broadcast_to(f_part[:, None, None, :], (seq_f, seq_h, seq_w, f_part.shape[-1]))
+    h_grid = jnp.broadcast_to(freqs_h[h_sam][None, :, None, :], (seq_f, seq_h, seq_w, freqs_h.shape[-1]))
+    w_grid = jnp.broadcast_to(freqs_w[w_sam][None, None, :, :], (seq_f, seq_h, seq_w, freqs_w.shape[-1]))
+    parts.append(jnp.concatenate([f_grid, h_grid, w_grid], axis=-1).reshape(seq_f * seq_h * seq_w, -1))
 
-  return np.concatenate(parts, axis=0).astype(np.complex64)
+  return jnp.concatenate(parts, axis=0)
 
 
 class CausalConv1d(nnx.Module):
@@ -247,6 +246,7 @@ class AdaLayerNormS2V(nnx.Module):
       dtype: jnp.dtype,
       weights_dtype: jnp.dtype,
       precision: Optional[jax.lax.Precision],
+      sharding: Sharding | None = None,
       rngs: nnx.Rngs,
   ):
     self.linear = nnx.Linear(
@@ -256,6 +256,8 @@ class AdaLayerNormS2V(nnx.Module):
         dtype=dtype,
         param_dtype=weights_dtype,
         precision=precision,
+        kernel_metadata=param_metadata(sharding, "adain_linear_kernel", ("embed", "mlp")),
+        bias_metadata=param_metadata(sharding, "adain_linear_bias", ("mlp",)),
         rngs=rngs,
     )
     self.norm = FP32LayerNorm(rngs=rngs, dim=output_dim // 2, eps=1e-5, elementwise_affine=False)
@@ -320,6 +322,7 @@ class AudioInjectorWAN(nnx.Module):
                   dtype=dtype,
                   weights_dtype=weights_dtype,
                   precision=precision,
+                  sharding=sharding,
                   rngs=rngs,
               )
               for _ in range(num_inject)
@@ -891,8 +894,8 @@ class WanS2VModel(nnx.Module):
     mask_input = jnp.concatenate(mask_parts, axis=1)
     x = x + self.trainable_cond_mask(mask_input).astype(x.dtype)
 
-    # Precomputed static 3D RoPE: (1, 1, total_seq_len, head_dim // 2) complex64
-    rotary_emb = jnp.asarray(_rope_precompute_np(grids, self.head_dim, self.rope_max_seq_len))[None, None, :, :]
+    # 3D RoPE computed on-device: (1, 1, total_seq_len, head_dim // 2) complex64
+    rotary_emb = _rope_precompute(grids, self.head_dim, self.rope_max_seq_len)[None, None, :, :]
 
     # 5. Timestep & text conditioning
     t_in = timestep.astype(jnp.float32)

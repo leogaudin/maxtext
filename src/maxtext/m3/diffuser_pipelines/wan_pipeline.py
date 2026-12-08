@@ -72,15 +72,18 @@ _CAST_EXCLUSION_KEYWORDS = (
 )
 
 
-def _is_cast_excluded(path_str: str) -> bool:
-  return any(keyword in path_str.lower() for keyword in _CAST_EXCLUSION_KEYWORDS)
+def _is_cast_excluded(path_str: str, extra_exclusions: Tuple[str, ...] = ()) -> bool:
+  lower = path_str.lower()
+  return any(keyword in lower for keyword in _CAST_EXCLUSION_KEYWORDS) or any(
+      keyword in lower for keyword in extra_exclusions
+  )
 
 
-def cast_with_exclusion(path, x, dtype_to_cast):
-  """Casts arrays to dtype_to_cast, but keeps params from any 'norm' layer in float32."""
+def cast_with_exclusion(path, x, dtype_to_cast, extra_exclusions: Tuple[str, ...] = ()):
+  """Casts arrays to dtype_to_cast, but keeps params matching exclusion keywords in float32."""
   path_str = ".".join(str(k.key) if isinstance(k, jax.tree_util.DictKey) else str(k) for k in path)
 
-  if _is_cast_excluded(path_str):
+  if _is_cast_excluded(path_str, extra_exclusions=extra_exclusions):
     # Keep LayerNorm/GroupNorm weights and biases in full precision
     target_dtype = jnp.float32
   else:
