@@ -3262,7 +3262,9 @@ class HardwareAndMesh(BaseModel):
   )
   custom_mesh: str = Field(
       "",
-      description="Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore']",
+      description=(
+          "Available options: ['hybrid_ring_64x4', 'hybrid_ring_32x8', 'tpu7x_torus_yx_zcore', 'single_tc_snake_y_xz']"
+      ),
   )
   custom_mesh_and_rule: CustomRule = Field(
       CustomRule.DEFAULT,
