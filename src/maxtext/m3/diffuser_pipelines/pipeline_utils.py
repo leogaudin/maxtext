@@ -55,7 +55,7 @@ class Profiler:
       return
     log_dir = self.config.checkpoint.tensorboard_dir
     if not log_dir or log_dir.startswith("gs://"):
-      run_name = self.config.checkpoint.run_name or "run"
+      run_name = self.config.run_name or "run"
       log_dir = os.path.join("/tmp/profiler_traces", run_name)
     if self.session_name:
       log_dir = os.path.join(log_dir, self.session_name)
@@ -70,7 +70,7 @@ class Profiler:
       jax.profiler.stop_trace()
       trace_dir = self.config.checkpoint.tensorboard_dir
       if trace_dir.startswith("gs://"):
-        run_name = self.config.checkpoint.run_name or "run"
+        run_name = self.config.run_name or "run"
         local_dir = os.path.join("/tmp/profiler_traces", run_name)
         if os.path.exists(local_dir):
           try:

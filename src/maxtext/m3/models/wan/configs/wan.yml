@@ -18,6 +18,9 @@
 # which supply model-specific identity, prompt, resolution/fps, scheduler flow_shift, and
 # architecture fields (`transformer`, `autoencoder`).
 
+run_name: ""
+hf_access_token: ""
+
 pipeline:
   pipeline_class: maxtext.m3.diffuser_pipelines.wan_pipeline.WanPipeline2_1
   prompt_file: ""
@@ -63,6 +66,7 @@ transformer:
   eps: 1.0e-6
   image_dim: null
   added_kv_proj_dim: null
+  image_seq_len: null
   rope_max_seq_len: 1024
   # Base TransformerConfig fields
   dim: null
@@ -301,7 +305,6 @@ data:
   eval_data_dir: ""
 
 checkpoint:
-  run_name: ""
   checkpoint_directory: ""
   output_dir: ""
   checkpoint_every: -1
@@ -313,7 +316,6 @@ checkpoint:
   aot_cache_dir: ""
   unet_checkpoint: ""
   revision: ""
-  hf_access_token: ""
   lightning_from_pt: True
   lightning_repo: ""
   lightning_ckpt: ""

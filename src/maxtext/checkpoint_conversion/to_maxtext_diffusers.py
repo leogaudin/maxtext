@@ -22,7 +22,7 @@ only restores the checkpoint and never reads safetensors.
 
 Usage:
   python src/maxtext/checkpoint_conversion/to_maxtext_diffusers.py <model.yml> \
-      checkpoint.output_dir=<dir> transformer.scan_layers=false checkpoint.hf_access_token=<token>
+      checkpoint.output_dir=<dir> transformer.scan_layers=false hf_access_token=<token>
 """
 
 import concurrent.futures
@@ -387,7 +387,7 @@ def convert_diffusers_states(config) -> dict:
         f" Registered: {sorted(DIFFUSERS_PARAM_MAPPING)} (param_mapping.DIFFUSERS_PARAM_MAPPING)."
     )
   mapping_cls = DIFFUSERS_PARAM_MAPPING[model_name]
-  token = config.checkpoint.hf_access_token or os.environ.get("HF_TOKEN")
+  token = config.hf_access_token or os.environ.get("HF_TOKEN")
   repo_dir = download_diffusers_components(
       config.pipeline.pretrained_model_name_or_path,
       components=list(mapping_cls.COMPONENTS),

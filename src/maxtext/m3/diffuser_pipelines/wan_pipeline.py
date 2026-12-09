@@ -50,7 +50,7 @@ from maxtext.m3.models.wan import (
     WanSharding,
 )
 from maxtext.m3.models.wan.text_encoder_wan import check_tensor_parallel_divides
-from maxtext.m3.models.wan.utils_wan import create_wan_mesh, device_put_replicated, get_flash_block_sizes, get_precision
+from maxtext.m3.models.wan.utils_wan import create_wan_mesh, device_put_replicated
 from maxtext.multimodal.processor_vae import PipelineImageInput, VaeVideoProcessor
 from maxtext.utils import max_logging
 import numpy as np
@@ -256,53 +256,16 @@ def put_params_into_state(
   return state
 
 
-# For some reason, jitting this function increases the memory significantly, so instead manually move weights to device.
-def _wan_model_kwargs(config: DiffusionConfig, wan_config: dict, ckpt_scan_layers=None) -> dict:
-  """Adds the runtime (sharding / dtype / attention) settings from `config` to a WanModel config."""
-  wan_config = dict(wan_config)
-  if config.pipeline.model_type == "I2V":
-    # WAN 2.1 I2V uses image embeddings via CLIP encoder (image_dim and added_kv_proj_dim are set)
-    # WAN 2.2 I2V uses VAE-encoded latent conditioning (image_dim and added_kv_proj_dim are None in the transformer config)
-    if config.pipeline.model_name == "wan2.1":
-      if wan_config.get("image_seq_len") is None:
-        wan_config["image_seq_len"] = 257
-
-  wan_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
-  wan_config["dtype"] = config.transformer.activations_dtype
-  wan_config["weights_dtype"] = config.transformer.weights_dtype
-  wan_config["attention"] = config.transformer.attention
-  wan_config["precision"] = get_precision(config.transformer)
-  wan_config["flash_block_sizes"] = get_flash_block_sizes(config.transformer)
-  wan_config["flash_min_seq_length"] = config.transformer.flash_min_seq_length
-  wan_config["dropout"] = config.transformer.dropout
-  wan_config["mask_padding_tokens"] = config.transformer.mask_padding_tokens
-  # The param layout (stacked or per-layer blocks) is fixed by the checkpoint.
-  wan_config["scan_layers"] = config.transformer.scan_layers if ckpt_scan_layers is None else ckpt_scan_layers
-  wan_config["enable_jax_named_scopes"] = config.transformer.enable_jax_named_scopes
-  wan_config["attention_config"] = {
-      "use_base2_exp": config.transformer.use_base2_exp,
-      "use_experimental_scheduler": config.transformer.use_experimental_scheduler,
-      "ulysses_shards": config.transformer.ulysses_shards,
-      "ulysses_attention_chunks": config.transformer.ulysses_attention_chunks,
-  }
-  return wan_config
-
-
-def model_init_config_for_wan(model_config: dict) -> dict:
-  """Filters a (possibly raw HF) transformer config to WanModel.__init__ arguments."""
-  from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config  # pylint: disable=import-outside-toplevel
-
-  model_config = dict(model_config)
-  model_config.pop("scan_layers", None)
-  return model_init_config(WanModel, model_config)
-
-
 def create_random_sharded_transformer(mesh: Mesh, config: DiffusionConfig, wan_config: dict, seed: int = 0):
   """Builds a randomly initialized WanModel directly on `mesh` shardings (no checkpoint read).
 
   Used for performance benchmarking (the GPU baseline also trains from a random init on mock data).
   """
-  wan_config = _wan_model_kwargs(config, model_init_config_for_wan(wan_config))
+  from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config  # pylint: disable=import-outside-toplevel
+
+  wan_config = model_init_config(WanModel, {**config.transformer.model_dump(), **wan_config})
+  wan_config["dtype"] = config.transformer.activations_dtype
+  wan_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
   abstract = nnx.eval_shape(lambda: WanModel(**wan_config, rngs=nnx.Rngs(seed)))
   graphdef, abstract_state = nnx.split(abstract)
   shardings = state_shardings(abstract_state, mesh)
@@ -328,6 +291,7 @@ def create_sharded_logical_transformer(
     subfolder: str = "",
 ):
   """Build a WanModel via eval_shape and place checkpoint params directly onto `mesh` shardings."""
+  from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config  # pylint: disable=import-outside-toplevel
 
   def create_model(rngs: nnx.Rngs, wan_config: dict):
     wan_transformer = WanModel(**wan_config, rngs=rngs)
@@ -335,8 +299,9 @@ def create_sharded_logical_transformer(
 
   # 1. Load config and params from the restored (or in-memory converted) checkpoint.
   checkpoint_state, wan_config = _restored_component(restored_checkpoint, subfolder, WanModel)
-  ckpt_scan_layers = wan_config.pop("scan_layers", None)
-  wan_config = _wan_model_kwargs(config, wan_config, ckpt_scan_layers)
+  wan_config = model_init_config(WanModel, {**config.transformer.model_dump(), **wan_config})
+  wan_config["dtype"] = config.transformer.activations_dtype
+  wan_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
 
   # 2. eval_shape - will not use flops or create weights on device
   # thus not using HBM memory.

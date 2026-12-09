@@ -82,10 +82,6 @@ class WanPipelineHelpersTest(unittest.TestCase):
     self.assertEqual(cast["blocks"]["norm2"]["scale"].dtype, jnp.float32)
     self.assertEqual(cast["blocks"]["attn1"]["kernel"].dtype, jnp.bfloat16)
 
-  def test_model_init_config_for_wan(self):
-    raw = dict(_WAN_CONFIG, scan_layers=True, _diffusers_version="0.33.0", foo=1)
-    self.assertEqual(wan_pipeline.model_init_config_for_wan(raw), _WAN_CONFIG)
-
   def test_nearest_interp(self):
     src = np.arange(10.0)
     np.testing.assert_array_equal(wan_pipeline.nearest_interp(src, 1), [9.0])
@@ -148,7 +144,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
     for name, (model_type, supported_types, image_encoder_class) in expected.items():
       with self.subTest(name):
         path = os.path.join(_WAN_CONFIG_DIR, name)
-        cfg = config_lib.initialize(["prog", path, "checkpoint.run_name=t"], unittest=True)
+        cfg = config_lib.initialize(["prog", path, "run_name=t"], unittest=True)
         self.assertEqual(cfg.pipeline.pipeline_class, wan_cls)
         self.assertEqual(cfg.pipeline.model_type, model_type)
         self.assertEqual(list(cfg.pipeline.supported_types), supported_types)
@@ -161,9 +157,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
         other = "T2V" if model_type == "I2V" else "I2V"
         with self.assertRaises(NotImplementedError):
           sample.get_pipeline_class(
-              config_lib.initialize(
-                  ["prog", path, "checkpoint.run_name=t", f"pipeline.model_type={other}"], unittest=True
-              ).pipeline
+              config_lib.initialize(["prog", path, "run_name=t", f"pipeline.model_type={other}"], unittest=True).pipeline
           )
 
   def test_load_conditioning_image(self):

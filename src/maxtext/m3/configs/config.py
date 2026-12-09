@@ -185,7 +185,6 @@ class CheckpointConfig(BaseModel):
 
   model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
-  run_name: str = ""
   checkpoint_directory: str = ""
   output_dir: str = ""
   checkpoint_every: int = -1
@@ -197,7 +196,6 @@ class CheckpointConfig(BaseModel):
   aot_cache_dir: str = ""
   unet_checkpoint: str = ""
   revision: str = ""
-  hf_access_token: str = ""
   lightning_from_pt: bool = True
   lightning_repo: str = ""
   lightning_ckpt: str = ""
@@ -304,7 +302,7 @@ class TransformerConfig(BaseModel):
   weights_dtype: Any = "bfloat16"
   activations_dtype: Any = "bfloat16"
   attention: str = "flash"
-  precision: str = "DEFAULT"
+  precision: Any = "DEFAULT"
   scan_layers: bool = False
   dropout: float = 0.0
   split_head_dim: bool = True
@@ -347,17 +345,6 @@ class TransformerConfig(BaseModel):
 # ----------------------------------------------------------------------------
 
 
-def _iter_nested_models(model: BaseModel) -> list[BaseModel]:
-  """Returns all nested `BaseModel` sub-configs in depth-first field declaration order."""
-  result: list[BaseModel] = []
-  for fname in type(model).model_fields:
-    sub = model.__dict__.get(fname)
-    if isinstance(sub, BaseModel):
-      result.append(sub)
-      result.extend(_iter_nested_models(sub))
-  return result
-
-
 class BaseConfig(BaseModel):
   """Base top-level configuration class coordinating nested sub-configs and runtime setups."""
 
@@ -368,15 +355,8 @@ class BaseConfig(BaseModel):
   trainer: TrainerConfig = Field(default_factory=TrainerConfig)
   data: DataConfig = Field(default_factory=DataConfig)
   transformer: TransformerConfig = Field(default_factory=TransformerConfig)
-
-  def _get_subconfigs(self) -> list[BaseModel]:
-    """Returns all populated sub-config models (including nested ones like `trainer.optimizer`)."""
-    return _iter_nested_models(self)
-
-  @classmethod
-  def from_dict(cls, raw: dict[str, Any]) -> "BaseConfig":
-    """Validates a nested dictionary directly into the config hierarchy without duplicating keys."""
-    return cls.model_validate(raw)
+  run_name: str = ""
+  hf_access_token: str = ""
 
 
 # ----------------------------------------------------------------------------
@@ -581,9 +561,28 @@ def process_config(
   else:
     cfg = BaseConfig.model_validate(raw_dict)
 
-  # 3. Convert JAX dtypes on their canonical sub-configs.
+  # 3. Convert JAX dtypes, precision, and flash block sizes on their canonical sub-configs.
   cfg.transformer.weights_dtype = _to_jnp_dtype(cfg.transformer.weights_dtype)
   cfg.transformer.activations_dtype = _to_jnp_dtype(cfg.transformer.activations_dtype)
+  if isinstance(cfg.transformer.precision, str):
+    cfg.transformer.precision = jax.lax.Precision[cfg.transformer.precision] if cfg.transformer.precision else None
+  if hasattr(cfg.transformer, "flash_block_sizes") and isinstance(cfg.transformer.flash_block_sizes, dict):
+    fbs = cfg.transformer.flash_block_sizes
+    if fbs:
+      # Lazy import: tokamax is an optional TPU dependency.
+      from maxtext.m3.models.wan.utils_wan import BlockSizes  # pylint: disable=import-outside-toplevel
+
+      cfg.transformer.flash_block_sizes = BlockSizes(
+          block_q=fbs["block_q"],
+          block_kv_compute=fbs["block_kv_compute"],
+          block_kv=fbs["block_kv"],
+          block_q_dkv=fbs["block_q_dkv"],
+          block_kv_dkv=fbs["block_kv_dkv"],
+          block_kv_dkv_compute=fbs["block_kv_dkv_compute"],
+          use_fused_bwd_kernel=True,
+      )
+    else:
+      cfg.transformer.flash_block_sizes = None
   if hasattr(cfg, "autoencoder"):
     cfg.autoencoder.vae_weights_dtype = _to_jnp_dtype(cfg.autoencoder.vae_weights_dtype)
     cfg.autoencoder.vae_dtype = _to_jnp_dtype(cfg.autoencoder.vae_dtype)
@@ -595,14 +594,14 @@ def process_config(
     cfg.pipeline.image_encoder_dtype = _to_jnp_dtype(cfg.pipeline.image_encoder_dtype)
 
   # 4. Post-process run_name and directory paths on `cfg.checkpoint`.
+  if not cfg.run_name:
+    cfg.run_name = os.environ.get("JOBSET_NAME", "") or datetime.datetime.now().strftime("%Y-%m-%d-%H-%M")
   ckpt = cfg.checkpoint
-  if not ckpt.run_name:
-    ckpt.run_name = os.environ.get("JOBSET_NAME", "") or datetime.datetime.now().strftime("%Y-%m-%d-%H-%M")
   if ckpt.output_dir:
     if not ckpt.tensorboard_dir:
-      ckpt.tensorboard_dir = os.path.join(ckpt.output_dir, ckpt.run_name, "tensorboard", "")
+      ckpt.tensorboard_dir = os.path.join(ckpt.output_dir, cfg.run_name, "tensorboard", "")
     if not ckpt.metrics_dir:
-      ckpt.metrics_dir = os.path.join(ckpt.output_dir, ckpt.run_name, "metrics", "")
+      ckpt.metrics_dir = os.path.join(ckpt.output_dir, cfg.run_name, "metrics", "")
 
   # 5. Post-process logical axis rules & data sharding to true tuples (required by Flax/JAX SPMD).
   cfg.device.logical_axis_rules = _lists_to_tuples(cfg.device.logical_axis_rules)

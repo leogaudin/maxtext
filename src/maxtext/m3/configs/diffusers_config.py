@@ -102,6 +102,7 @@ class DiffusionTransformerConfig(TransformerConfig):
   eps: float = 1e-6
   image_dim: Optional[int] = None
   added_kv_proj_dim: Optional[int] = None
+  image_seq_len: Optional[int] = None
   rope_max_seq_len: int = 1024
   flash_block_sizes: Optional[Any] = None
   flash_min_seq_length: int = 4096

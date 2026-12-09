@@ -62,9 +62,6 @@ def call_pipeline(config, scheduler_config, pipeline, prompt, negative_prompt, n
 
 def _get_output_filename(config, seed: int, filename_prefix: str, idx: int) -> str:
   """Output video filename, e.g. `wan2.1_output_<seed>_<idx>.mp4`."""
-  output_pattern = getattr(config, "output_filename_pattern", None)
-  if output_pattern:
-    return output_pattern.format(prefix=filename_prefix, seed=seed, index=idx)
   return f"{filename_prefix}{config.model_name}_output_{seed}_{idx}.mp4"
 
 
@@ -103,7 +100,7 @@ def inference_generate_video(config, pipeline, filename_prefix=""):
       f" {len(prompts)}, video prefix: {filename_prefix}"
   )
 
-  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint)
+  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint.output_dir, config.run_name)
   saved_video_paths = []
 
   if not is_multi_prompt:
@@ -138,10 +135,7 @@ def inference_generate_video(config, pipeline, filename_prefix=""):
 
 def run(config, pipeline=None, filename_prefix=""):
   """Load the pipeline (if needed), warm up/compile, then generate and save videos."""
-  tensorboard_dir = config.checkpoint.tensorboard_dir
-  run_name = config.checkpoint.run_name
-  enable_tensorboard = getattr(config.trainer, "enable_tensorboard", True)
-  writer = max_utils.initialize_summary_writer(tensorboard_dir, run_name, enable_tensorboard)
+  writer = max_utils.initialize_summary_writer(config.checkpoint.tensorboard_dir, config.run_name, True)
   if jax.process_index() == 0 and writer:
     max_logging.log(f"TensorBoard logs will be written to: {config.checkpoint.tensorboard_dir}")
 
@@ -250,7 +244,7 @@ def run(config, pipeline=None, filename_prefix=""):
 
   s0 = time.perf_counter()
   saved_video_path = []
-  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint)
+  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint.output_dir, config.run_name)
 
   if not is_multi_prompt:
     prompt = [prompts[0]] * batch_size

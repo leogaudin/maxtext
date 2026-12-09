@@ -43,6 +43,7 @@ transformer:
   num_layers: 40
   image_dim: 1280
   added_kv_proj_dim: 5120
+  image_seq_len: 257
 
 scheduler:
   flow_shift: 3.0

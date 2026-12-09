@@ -72,6 +72,7 @@ from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
     _get_item_from_composite,
     _import_class,
     create_diffusers_checkpoint_manager,
+    model_init_config,
     save_diffusers_checkpoint,
 )
 from maxtext.checkpoint_conversion.utils.param_mapping import DIFFUSERS_PARAM_MAPPING
@@ -81,8 +82,9 @@ from maxtext.m3.diffuser_pipelines.pipeline_utils import Profiler, _to_int_path,
 
 # TODO: Wan-specific model kwargs; move them behind a pipeline / model hook (e.g. a `DiffusionPipeline.transformer_kwargs`
 # classmethod, with `state_shardings` in `pipeline_utils`) when a second model family is trained.
-from maxtext.m3.diffuser_pipelines.wan_pipeline import _wan_model_kwargs, model_init_config_for_wan, state_shardings
+from maxtext.m3.diffuser_pipelines.wan_pipeline import state_shardings
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
+from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
 from maxtext.utils import max_logging
 
 # Mesh axes the batch dimension is split over (the `activation_batch` rule of the diffusion ymls).
@@ -400,12 +402,14 @@ def train_loop(config) -> float:
 
   mesh = mesh_from_config(config.device)
   checkpoint_dir = config.checkpoint.checkpoint_directory or ""
+  components = DIFFUSERS_PARAM_MAPPING[config.pipeline.model_name].COMPONENTS
+  transformer_cls, vae_cls = _import_class(components["transformer"]), _import_class(components["vae"])
   # The yml's `transformer` / `autoencoder` blocks; a checkpoint's take precedence, as they fix the architecture.
-  # Exclude runtime dtypes (set by `_wan_model_kwargs`) so `transformer_config` stays JSON-serializable for export.
+  # Exclude runtime objects so `transformer_config` stays JSON-serializable for export.
   transformer_config = {
       k: v
-      for k, v in model_init_config_for_wan(config.transformer.model_dump()).items()
-      if k not in ("weights_dtype", "dtype")
+      for k, v in model_init_config(transformer_cls, config.transformer.model_dump()).items()
+      if k not in ("weights_dtype", "dtype", "scan_layers", "precision", "flash_block_sizes")
   }
   vae_config = config.autoencoder.model_dump()
   if checkpoint_dir:
@@ -413,8 +417,6 @@ def train_loop(config) -> float:
     vae_config = restore_config(checkpoint_dir, "vae") or vae_config  # e.g. an export of a from-scratch run
   elif not transformer_config or not transformer_config.get("num_layers"):
     raise ValueError("Training from scratch needs transformer architecture fields (e.g. `num_layers`) in the config.")
-  components = DIFFUSERS_PARAM_MAPPING[config.pipeline.model_name].COMPONENTS
-  transformer_cls, vae_cls = _import_class(components["transformer"]), _import_class(components["vae"])
   batch = int(config.trainer.global_batch_size_to_train_on)
   latent_shape = vae_cls.latent_shape(
       vae_config, batch, config.pipeline.num_frames, config.pipeline.height, config.pipeline.width
@@ -431,9 +433,9 @@ def train_loop(config) -> float:
         f"per_device_batch_size={config.trainer.per_device_batch_size} gives a global batch of {batch}, which does "
         f"not split over the {batch_shards} shards of mesh axes {_BATCH_AXES}."
     )
-  kwargs = _wan_model_kwargs(
-      config, model_init_config_for_wan(transformer_config), ckpt_scan_layers=transformer_config.get("scan_layers")
-  )
+  kwargs = model_init_config(transformer_cls, {**config.transformer.model_dump(), **transformer_config})
+  kwargs["dtype"] = config.transformer.activations_dtype
+  kwargs["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
   kwargs["remat_policy"] = remat_policy(config.trainer.remat_policy)
   max_train_steps = config.trainer.max_train_steps
   log_period = max(config.trainer.log_period, 1)

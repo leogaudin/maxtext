@@ -31,11 +31,10 @@ import jax.numpy as jnp
 from jax.sharding import Mesh
 import numpy as np
 
-from maxtext.checkpoint_conversion.to_maxtext_diffusers import restore_diffusers_checkpoint
+from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config, restore_diffusers_checkpoint
 from maxtext.m3.configs import config as config_lib
 from maxtext.m3.core.sharding import mesh_from_config
 from maxtext.m3.diffuser_pipelines.pipeline_utils import _to_int_path
-from maxtext.m3.diffuser_pipelines.wan_pipeline import _wan_model_kwargs, model_init_config_for_wan
 from maxtext.m3.models.diffuser_schedulers.scheduling_flow_match import FlaxFlowMatchScheduler
 from maxtext.m3.models.wan import WanModel, utils_wan
 from maxtext.m3.models.wan.utils_wan import WAN_MESH_AXES, WanSharding
@@ -232,7 +231,9 @@ class TrainLoopTest(absltest.TestCase):
     resumed_dir = self.create_tempdir().full_path
     resumed = _tiny_config(resumed_dir, {"checkpoint.checkpoint_directory": export_dir, "trainer.max_train_steps": 1})
     mesh = mesh_from_config(resumed.device)
-    kwargs = _wan_model_kwargs(resumed, model_init_config_for_wan(_CONFIG))
+    kwargs = model_init_config(WanModel, {**resumed.transformer.model_dump(), **_CONFIG})
+    kwargs["dtype"] = resumed.transformer.activations_dtype
+    kwargs["sharding"] = WanSharding.from_rules(resumed.device.logical_axis_rules, WAN_MESH_AXES)
     with jax.set_mesh(mesh):
       model = loop_diffusers.create_model(resumed.trainer.seed, WanModel, kwargs, mesh, export_dir)
     # The restored params equal the exported ones, read back by the converter's (independent, replicated) reader.
@@ -245,7 +246,9 @@ class TrainLoopTest(absltest.TestCase):
     bf16 = _tiny_config(
         resumed_dir, {"checkpoint.checkpoint_directory": export_dir, "transformer.weights_dtype": "bfloat16"}
     )
-    kwargs = _wan_model_kwargs(bf16, model_init_config_for_wan(_CONFIG))
+    kwargs = model_init_config(WanModel, {**bf16.transformer.model_dump(), **_CONFIG})
+    kwargs["dtype"] = bf16.transformer.activations_dtype
+    kwargs["sharding"] = WanSharding.from_rules(bf16.device.logical_axis_rules, WAN_MESH_AXES)
     with jax.set_mesh(mesh):
       restored = loop_diffusers.create_model(bf16.trainer.seed, WanModel, kwargs, mesh, export_dir)
       initialized = loop_diffusers.create_model(bf16.trainer.seed, WanModel, kwargs, mesh, "")
