@@ -203,7 +203,9 @@ class ConfigOverridesTest(absltest.TestCase):
     self.assertEqual(config.transformer.num_layers, _CONFIG["num_layers"])
     self.assertEqual((config.trainer.learning_rate, config.trainer.max_train_steps), (1e-3, 4))
     config.trainer.optimizer.adam_b2 = 0.95
-    self.assertEqual(config.adam_b2, 0.95)
+    self.assertEqual(config.trainer.optimizer.adam_b2, 0.95)
+    with self.assertRaises(AttributeError):
+      _ = config.adam_b2
 
   def test_rejects_unknown_dataset_type(self):
     with self.assertRaisesRegex(ValueError, "dataset_type"):
@@ -232,7 +234,7 @@ class TrainLoopTest(absltest.TestCase):
     mesh = mesh_from_config(resumed.device)
     kwargs = _wan_model_kwargs(resumed, model_init_config_for_wan(_CONFIG))
     with jax.set_mesh(mesh):
-      model = loop_diffusers.create_model(resumed, WanModel, kwargs, mesh, export_dir)
+      model = loop_diffusers.create_model(resumed.trainer.seed, WanModel, kwargs, mesh, export_dir)
     # The restored params equal the exported ones, read back by the converter's (independent, replicated) reader.
     exported = flatten_dict(restore_diffusers_checkpoint(export_dir)["transformer_state"])
     exported = {_to_int_path(path[:-1] if path[-1] == "value" else path): v for path, v in exported.items()}
@@ -245,8 +247,8 @@ class TrainLoopTest(absltest.TestCase):
     )
     kwargs = _wan_model_kwargs(bf16, model_init_config_for_wan(_CONFIG))
     with jax.set_mesh(mesh):
-      restored = loop_diffusers.create_model(bf16, WanModel, kwargs, mesh, export_dir)
-      initialized = loop_diffusers.create_model(bf16, WanModel, kwargs, mesh, "")
+      restored = loop_diffusers.create_model(bf16.trainer.seed, WanModel, kwargs, mesh, export_dir)
+      initialized = loop_diffusers.create_model(bf16.trainer.seed, WanModel, kwargs, mesh, "")
     dtypes = {path: var[...].dtype for path, var in nnx.to_flat_state(nnx.state(restored, nnx.Param))}
     self.assertEqual(dtypes, {path: var[...].dtype for path, var in nnx.to_flat_state(nnx.state(initialized, nnx.Param))})
     self.assertEqual(set(dtypes.values()), {np.dtype(jnp.bfloat16), np.dtype(np.float32)})

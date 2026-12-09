@@ -186,11 +186,9 @@ class CheckpointConfig(BaseModel):
   model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
   run_name: str = ""
-  base_output_directory: str = ""
   checkpoint_directory: str = ""
   output_dir: str = ""
   checkpoint_every: int = -1
-  checkpoint_dir: str = ""
   tensorboard_dir: str = ""
   metrics_dir: str = ""
   save_final_checkpoint: bool = False
@@ -374,78 +372,6 @@ class BaseConfig(BaseModel):
   def _get_subconfigs(self) -> list[BaseModel]:
     """Returns all populated sub-config models (including nested ones like `trainer.optimizer`)."""
     return _iter_nested_models(self)
-
-  def __getattr__(self, name: str) -> Any:
-    for sub in self._get_subconfigs():
-      if name in type(sub).model_fields:
-        return getattr(sub, name)
-      if sub.__pydantic_extra__ and name in sub.__pydantic_extra__:
-        return sub.__pydantic_extra__[name]
-    if self.__pydantic_extra__ and name in self.__pydantic_extra__:
-      return self.__pydantic_extra__[name]
-    raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
-
-  def __getitem__(self, key: str) -> Any:
-    try:
-      return getattr(self, key)
-    except AttributeError as exc:
-      raise KeyError(key) from exc
-
-  def __setitem__(self, key: str, value: Any) -> None:
-    setattr(self, key, value)
-
-  def __setattr__(self, name: str, value: Any) -> None:
-    if name in self.__class__.model_fields:
-      super().__setattr__(name, value)
-      return
-    for sub in self._get_subconfigs():
-      if name in type(sub).model_fields or (sub.__pydantic_extra__ and name in sub.__pydantic_extra__):
-        setattr(sub, name, value)
-        return
-    if self.__pydantic_extra__ is None:
-      object.__setattr__(self, "__pydantic_extra__", {})
-    self.__pydantic_extra__[name] = value
-
-  def get(self, key: str, default: Any = None) -> Any:
-    try:
-      return getattr(self, key)
-    except AttributeError:
-      return default
-
-  def __contains__(self, key: str) -> bool:
-    try:
-      _ = getattr(self, key)
-      return True
-    except AttributeError:
-      return False
-
-  def keys(self):
-    return self.get_keys().keys()
-
-  def values(self):
-    return self.get_keys().values()
-
-  def items(self):
-    return self.get_keys().items()
-
-  def __iter__(self):
-    return iter(self.get_keys())
-
-  def get_keys(self) -> dict[str, Any]:
-    """Returns a flattened dictionary of all leaf fields across sub-configs and extra fields."""
-    d: dict[str, Any] = {}
-    for sub in self._get_subconfigs():
-      for fname in type(sub).model_fields:
-        val = getattr(sub, fname)
-        if not isinstance(val, BaseModel):
-          d.setdefault(fname, val)
-      if sub.__pydantic_extra__:
-        for k, v in sub.__pydantic_extra__.items():
-          d.setdefault(k, v)
-    if self.__pydantic_extra__:
-      for k, v in self.__pydantic_extra__.items():
-        d.setdefault(k, v)
-    return d
 
   @classmethod
   def from_dict(cls, raw: dict[str, Any]) -> "BaseConfig":
@@ -672,15 +598,11 @@ def process_config(
   ckpt = cfg.checkpoint
   if not ckpt.run_name:
     ckpt.run_name = os.environ.get("JOBSET_NAME", "") or datetime.datetime.now().strftime("%Y-%m-%d-%H-%M")
-  base_output_directory = ckpt.base_output_directory or ckpt.checkpoint_directory or ckpt.output_dir
-  if base_output_directory:
-    ckpt.base_output_directory = base_output_directory
+  if ckpt.output_dir:
     if not ckpt.tensorboard_dir:
-      ckpt.tensorboard_dir = os.path.join(base_output_directory, ckpt.run_name, "tensorboard", "")
-    if not ckpt.checkpoint_dir:
-      ckpt.checkpoint_dir = os.path.join(base_output_directory, ckpt.run_name, "checkpoints", "")
+      ckpt.tensorboard_dir = os.path.join(ckpt.output_dir, ckpt.run_name, "tensorboard", "")
     if not ckpt.metrics_dir:
-      ckpt.metrics_dir = os.path.join(base_output_directory, ckpt.run_name, "metrics", "")
+      ckpt.metrics_dir = os.path.join(ckpt.output_dir, ckpt.run_name, "metrics", "")
 
   # 5. Post-process logical axis rules & data sharding to true tuples (required by Flax/JAX SPMD).
   cfg.device.logical_axis_rules = _lists_to_tuples(cfg.device.logical_axis_rules)
@@ -694,10 +616,10 @@ def process_config(
   if not unittest_mode:
     jax_init_keys = {
         "skip_jax_distributed_system": cfg.device.skip_jax_distributed_system,
-        "enable_single_controller": cfg.get("enable_single_controller", False),
-        "inference_benchmark_test": cfg.get("inference_benchmark_test", False),
-        "compile_topology": cfg.get("compile_topology", ""),
-        "jax_distributed_initialization_timeout": cfg.get("jax_distributed_initialization_timeout", 300),
+        "enable_single_controller": getattr(cfg.device, "enable_single_controller", False),
+        "inference_benchmark_test": getattr(cfg.device, "inference_benchmark_test", False),
+        "compile_topology": getattr(cfg.device, "compile_topology", ""),
+        "jax_distributed_initialization_timeout": getattr(cfg.device, "jax_distributed_initialization_timeout", 300),
     }
     maybe_initialize_jax_distributed_system(jax_init_keys)
 
@@ -714,8 +636,8 @@ def process_config(
   if cfg.device.jax_cache_dir:
     jax.config.update("jax_compilation_cache_dir", cfg.device.jax_cache_dir)
 
-  for k, v in sorted(cfg.get_keys().items()):
-    max_logging.log(f"Config param {k}: {v}")
+  for section, values in sorted(cfg.model_dump().items()):
+    max_logging.log(f"Config section {section}: {values}")
 
   return cfg
 

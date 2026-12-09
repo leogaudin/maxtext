@@ -157,13 +157,13 @@ class WanPipelineHelpersTest(unittest.TestCase):
           self.assertTrue(cfg.pipeline.image_path)
         else:
           self.assertEqual(cfg.pipeline.image_path, "")
-        self.assertIs(sample.get_pipeline_class(cfg), wan_pipeline.WanPipeline2_1)
+        self.assertIs(sample.get_pipeline_class(cfg.pipeline), wan_pipeline.WanPipeline2_1)
         other = "T2V" if model_type == "I2V" else "I2V"
         with self.assertRaises(NotImplementedError):
           sample.get_pipeline_class(
               config_lib.initialize(
                   ["prog", path, "checkpoint.run_name=t", f"pipeline.model_type={other}"], unittest=True
-              )
+              ).pipeline
           )
 
   def test_load_conditioning_image(self):
@@ -183,19 +183,19 @@ class WanPipelineHelpersTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as d:
       path = os.path.join(d, "frame.png")
       PIL.Image.new("RGB", (40, 24), (0, 0, 255)).save(path)
-      pipe.config = types.SimpleNamespace(image_path=path)
+      pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(image_path=path))
       first = pipe._conditioning_image()  # pylint: disable=protected-access
       os.remove(path)  # a second load would fail now
       self.assertIs(pipe._conditioning_image(), first)  # pylint: disable=protected-access
     self.assertEqual(first.size, (40, 24))
     self.assertEqual(first.getpixel((0, 0)), (0, 0, 255))
-    pipe.config = types.SimpleNamespace(image_path="")
+    pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(image_path=""))
     self.assertIsNone(pipe._conditioning_image())  # pylint: disable=protected-access
 
   def test_prepare_latents_t2v(self):
     """T2V: seeded float32 noise [B, C, F', H', W'] and no condition; given latents are used as is (in float32)."""
     pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed without an image
-    pipe.config = types.SimpleNamespace(seed=7)
+    pipe.config = types.SimpleNamespace(trainer=types.SimpleNamespace(seed=7))
     pipe.vae_scale_factor_temporal, pipe.vae_scale_factor_spatial = 4, 8
     latents, condition = pipe.prepare_latents(batch_size=2, height=64, width=96, num_frames=9, num_channels_latents=16)
     self.assertIsNone(condition)
@@ -213,7 +213,7 @@ class WanPipelineHelpersTest(unittest.TestCase):
 
     def _pipe(model_type):
       pipe = object.__new__(wan_pipeline.WanPipeline2_1)  # no components needed
-      pipe.config = types.SimpleNamespace(model_type=model_type)
+      pipe.config = types.SimpleNamespace(pipeline=types.SimpleNamespace(model_type=model_type))
       pipe.vae_scale_factor_spatial = 8
       return pipe
 

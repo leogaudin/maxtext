@@ -42,9 +42,6 @@ autoencoder:
   base_dim: 160
   decoder_base_dim: 256
   z_dim: 48
-  dim_mult: [1, 2, 4, 4]
-  num_res_blocks: 2
-  attn_scales: []
   is_residual: True
   in_channels: 12
   out_channels: 12

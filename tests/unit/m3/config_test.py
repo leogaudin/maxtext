@@ -132,7 +132,7 @@ class ProcessConfigTest(unittest.TestCase):
   def test_derived_fields(self):
     cfg = config_lib.process_config(
         {
-            "checkpoint": {"run_name": "r", "base_output_directory": "gs://bucket/out"},
+            "checkpoint": {"run_name": "r", "output_dir": "gs://bucket/out"},
             "device": {"logical_axis_rules": [["batch", ["data", "fsdp"]], ["embed", "fsdp"]]},
             "transformer": {"weights_dtype": "float32", "activations_dtype": "bfloat16"},
             "trainer": {"per_device_batch_size": 2},
@@ -142,7 +142,6 @@ class ProcessConfigTest(unittest.TestCase):
     self.assertIsInstance(cfg, config_lib.BaseConfig)
     self.assertNotIsInstance(cfg, DiffusionConfig)
     self.assertEqual(cfg.checkpoint.tensorboard_dir, "gs://bucket/out/r/tensorboard/")
-    self.assertEqual(cfg.checkpoint.checkpoint_dir, "gs://bucket/out/r/checkpoints/")
     self.assertEqual(cfg.checkpoint.metrics_dir, "gs://bucket/out/r/metrics/")
     self.assertEqual(cfg.device.logical_axis_rules, (("batch", ("data", "fsdp")), ("embed", "fsdp")))
     self.assertEqual(cfg.transformer.weights_dtype, jnp.float32)
@@ -163,10 +162,7 @@ class ProcessConfigTest(unittest.TestCase):
     with mock.patch.dict(os.environ, {"JOBSET_NAME": "jobset-1"}):
       cfg = config_lib.process_config({}, unittest=True)
     self.assertEqual(cfg.checkpoint.run_name, "jobset-1")
-    self.assertEqual(
-        (cfg.checkpoint.tensorboard_dir, cfg.checkpoint.checkpoint_dir, cfg.checkpoint.metrics_dir),
-        ("", "", ""),
-    )
+    self.assertEqual((cfg.checkpoint.tensorboard_dir, cfg.checkpoint.metrics_dir), ("", ""))
 
   def test_cli_overrides_and_kwargs_win(self):
     cfg = config_lib.process_config(
@@ -243,62 +239,18 @@ class BaseConfigTest(unittest.TestCase):
 
   def test_lookup_and_no_duplication(self):
     self.assertEqual(self.cfg.trainer.learning_rate, 1e-4)
-    self.assertEqual(self.cfg.learning_rate, 1e-4)
     self.assertEqual(self.cfg.trainer.optimizer.adam_b1, 0.85)
-    self.assertEqual(self.cfg.adam_b1, 0.85)
     self.assertEqual(self.cfg.device.ici_fsdp_parallelism, 8)
-    self.assertEqual(self.cfg.ici_fsdp_parallelism, 8)
     self.assertEqual(self.cfg.my_extra, "x")
     # Zero key duplication across sub-configs.
     self.assertFalse(self.cfg.device.__pydantic_extra__)
     self.assertFalse(self.cfg.trainer.__pydantic_extra__)
     self.assertFalse(self.cfg.trainer.optimizer.__pydantic_extra__)
     self.assertEqual(self.cfg.__pydantic_extra__, {"my_extra": "x"})
-    self.assertEqual(self.cfg["learning_rate"], 1e-4)
-    self.assertEqual(self.cfg.get("missing", 7), 7)
-    self.assertIn("ici_fsdp_parallelism", self.cfg)
-    self.assertNotIn("missing", self.cfg)
-    with self.assertRaises(AttributeError):
-      _ = self.cfg.missing
-    with self.assertRaises(KeyError):
-      _ = self.cfg["missing"]
-
-  def test_setattr_is_visible_to_reads(self):
-    cfg = config_lib.BaseConfig.from_dict(
-        {
-            "trainer": {"learning_rate": 1e-4, "enable_profiler": True},
-            "checkpoint": {"tensorboard_dir": "gs://a/tb/"},
-        }
-    )
-    cfg.learning_rate = 3e-4
-    cfg.enable_profiler = False
-    cfg.tensorboard_dir = "gs://b/tb/"
-    cfg["new_key"] = 5
-    self.assertEqual(cfg.learning_rate, 3e-4)
-    self.assertEqual(cfg.trainer.learning_rate, 3e-4)
-    self.assertFalse(cfg.trainer.enable_profiler)
-    self.assertEqual(cfg.tensorboard_dir, "gs://b/tb/")
-    self.assertEqual(cfg.checkpoint.tensorboard_dir, "gs://b/tb/")
-    self.assertEqual(cfg.new_key, 5)
-    keys = cfg.get_keys()
-    self.assertEqual((keys["learning_rate"], keys["enable_profiler"], keys["new_key"]), (3e-4, False, 5))
-
-  def test_diffusion_config_setattr(self):
-    cfg = config_lib.process_config(
-        {"checkpoint": {"run_name": "r"}, "pipeline": {"num_frames": 81}, "trainer": {"enable_profiler": True}},
-        unittest=True,
-    )
-    cfg.enable_profiler = False
-    cfg.num_frames = 17
-    self.assertFalse(cfg.trainer.enable_profiler)
-    self.assertEqual(cfg.pipeline.num_frames, 17)
-
-  def test_getattr_prefers_subconfig_over_top_level_extra(self):
-    cfg = config_lib.BaseConfig.from_dict({"trainer": {"learning_rate": 1e-4}, "learning_rate": 999.0})
-    self.assertEqual(cfg.learning_rate, 1e-4)
-    cfg.learning_rate = 2e-4
-    self.assertEqual(cfg.learning_rate, 2e-4)
-    self.assertEqual(cfg.trainer.learning_rate, 2e-4)
+    # Flat attribute access to nested fields is disallowed.
+    for flat_name in ("learning_rate", "adam_b1", "ici_fsdp_parallelism", "missing"):
+      with self.assertRaises(AttributeError):
+        getattr(self.cfg, flat_name)
 
 
 class InitializeTest(unittest.TestCase):

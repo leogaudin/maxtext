@@ -38,7 +38,7 @@ def load_conditioning_image(config) -> Image.Image | None:
 
 # --- Profiler ---
 def profiler_enabled(config):
-  return bool(getattr(config, "enable_profiler", False)) and jax.process_index() == 0
+  return bool(config.enable_profiler) and jax.process_index() == 0
 
 
 class Profiler:
@@ -51,11 +51,11 @@ class Profiler:
 
   def start(self):
     """Start a JAX trace if profiling is enabled on this process."""
-    if not profiler_enabled(self.config):
+    if not profiler_enabled(self.config.trainer):
       return
-    log_dir = getattr(self.config, "tensorboard_dir", "")
+    log_dir = self.config.checkpoint.tensorboard_dir
     if not log_dir or log_dir.startswith("gs://"):
-      run_name = getattr(self.config, "run_name", "run")
+      run_name = self.config.checkpoint.run_name or "run"
       log_dir = os.path.join("/tmp/profiler_traces", run_name)
     if self.session_name:
       log_dir = os.path.join(log_dir, self.session_name)
@@ -68,9 +68,9 @@ class Profiler:
     """Stop the active trace and upload it to GCS if tensorboard_dir is a gs:// path."""
     if self._active == "jax":  # pylint: disable=too-many-nested-blocks
       jax.profiler.stop_trace()
-      trace_dir = getattr(self.config, "tensorboard_dir", "")
+      trace_dir = self.config.checkpoint.tensorboard_dir
       if trace_dir.startswith("gs://"):
-        run_name = getattr(self.config, "run_name", "run")
+        run_name = self.config.checkpoint.run_name or "run"
         local_dir = os.path.join("/tmp/profiler_traces", run_name)
         if os.path.exists(local_dir):
           try:
@@ -235,7 +235,7 @@ class DiffusionPipeline:
     """
     if restored_checkpoint is None:
       if checkpoint_dir is None:
-        checkpoint_dir = getattr(config, "checkpoint_directory", None) or getattr(config, "checkpoint_dir", None)
+        checkpoint_dir = config.checkpoint.checkpoint_directory
       if not checkpoint_dir:
         raise ValueError(
             "checkpoint_directory is required: convert the model first with"

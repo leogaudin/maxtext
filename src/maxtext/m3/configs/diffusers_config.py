@@ -36,6 +36,7 @@ class AutoencoderConfig(BaseModel):
   dim_mult: list[int] = Field(default_factory=list)
   num_res_blocks: Optional[int] = None
   attn_scales: list[float] = Field(default_factory=list)
+  dropout: float = 0.0
   is_residual: bool = False
   in_channels: Optional[int] = None
   out_channels: Optional[int] = None
