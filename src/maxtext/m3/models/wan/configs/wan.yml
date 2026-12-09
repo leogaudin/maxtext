@@ -16,7 +16,7 @@
 # Not intended to be passed directly on the CLI; inherited by per-model YAMLs
 # (`wan2.1-t2v-14b.yml`, `wan2.1-t2v-1.3b.yml`, `wan2.1-i2v-14b-480p.yml`, `wan2.2-t2v-5b.yml`)
 # which supply model-specific identity, prompt, resolution/fps, scheduler flow_shift, and
-# architecture fields (`transformer_config`, `vae_config`).
+# architecture fields (`transformer`, `autoencoder`).
 
 pipeline:
   pipeline_class: maxtext.m3.diffuser_pipelines.wan_pipeline.WanPipeline2_1
@@ -112,9 +112,21 @@ transformer:
 autoencoder:
   vae_type: "autoencoder_kl"
   vae_class: maxtext.m3.models.wan.autoencoder_kl_wan.AutoencoderKLWan
-  vae_config:
-    z_dim: 16
-    temperal_downsample: [False, True, True]
+  z_dim: 16
+  temperal_downsample: [False, True, True]
+  base_dim: null
+  decoder_base_dim: null
+  dim_mult: []
+  num_res_blocks: null
+  attn_scales: []
+  is_residual: False
+  in_channels: null
+  out_channels: null
+  patch_size: null
+  scale_factor_temporal: null
+  scale_factor_spatial: null
+  latents_mean: []
+  latents_std: []
   vae_weights_dtype: "float32"
   vae_dtype: "float32"
   replicate_vae: False
@@ -296,6 +308,7 @@ checkpoint:
   aot_cache_dir: ""
   unet_checkpoint: ""
   revision: ""
+  hf_access_token: ""
   lightning_from_pt: True
   lightning_repo: ""
   lightning_ckpt: ""

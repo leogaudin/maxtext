@@ -29,7 +29,21 @@ class AutoencoderConfig(BaseModel):
 
   vae_type: str = "autoencoder_kl"
   vae_class: str = ""
-  vae_config: dict = Field(default_factory=dict)
+  z_dim: int = 16
+  temperal_downsample: list[bool] = Field(default_factory=lambda: [False, True, True])
+  base_dim: Optional[int] = None
+  decoder_base_dim: Optional[int] = None
+  dim_mult: list[int] = Field(default_factory=list)
+  num_res_blocks: Optional[int] = None
+  attn_scales: list[float] = Field(default_factory=list)
+  is_residual: bool = False
+  in_channels: Optional[int] = None
+  out_channels: Optional[int] = None
+  patch_size: Optional[int] = None
+  scale_factor_temporal: Optional[int] = None
+  scale_factor_spatial: Optional[int] = None
+  latents_mean: list[float] = Field(default_factory=list)
+  latents_std: list[float] = Field(default_factory=list)
   vae_weights_dtype: Any = "float32"
   vae_dtype: Any = "float32"
   replicate_vae: bool = False

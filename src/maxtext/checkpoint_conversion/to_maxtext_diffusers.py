@@ -22,7 +22,7 @@ only restores the checkpoint and never reads safetensors.
 
 Usage:
   python src/maxtext/checkpoint_conversion/to_maxtext_diffusers.py <model.yml> \
-      base_output_directory=<dir> scan_layers=false hf_access_token=<token>
+      checkpoint.base_output_directory=<dir> transformer.scan_layers=false checkpoint.hf_access_token=<token>
 """
 
 import concurrent.futures

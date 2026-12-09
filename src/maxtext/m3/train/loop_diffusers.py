@@ -32,7 +32,7 @@ The transformer is restored from a converted checkpoint (`checkpoint_directory`,
 `checkpoint_conversion/to_maxtext_diffusers.py`) as `weights_dtype` master weights, sharded directly onto the mesh,
 or randomly initialized from the yml's `transformer_config`. At the end it is exported, with the source checkpoint's
 other components (VAE, text encoder, scheduler), under `<output_dir>/export`, so
-`sample.py checkpoint_directory=<output_dir>/export` runs on it.
+`sample.py checkpoint.checkpoint_directory=<output_dir>/export` runs on it.
 
 Fields read: `max_train_steps`, `learning_rate`, the `trainer.optimizer` fields (`adam_*`, `warmup_steps_fraction`,
 `learning_rate_schedule_steps`, gradient clipping), `per_device_batch_size`, `height` / `width` / `num_frames`,
@@ -45,9 +45,10 @@ and the profiler fields (`enable_profiler`, `skip_first_n_steps_for_profiler`,
 Example (Wan 2.1 14B on one TPU v6e-8 host; float32 master weights fit with unscanned layers)::
 
     python3 -m maxtext.m3.train.loop_diffusers src/maxtext/m3/models/wan/configs/wan2.1-t2v-14b.yml \\
-      checkpoint_directory=gs://<bucket>/<converted checkpoint> output_dir=gs://<bucket>/<run> \\
-      weights_dtype=float32 scan_layers=false remat_policy=FULL ici_fsdp_parallelism=8 ici_context_parallelism=1 \\
-      height=256 width=448 num_frames=17 max_train_steps=10
+      checkpoint.checkpoint_directory=gs://<bucket>/<converted checkpoint> checkpoint.output_dir=gs://<bucket>/<run> \\
+      transformer.weights_dtype=float32 transformer.scan_layers=false trainer.remat_policy=FULL \\
+      device.ici_data_parallelism=1 device.ici_fsdp_parallelism=8 device.ici_context_parallelism=1 \\
+      pipeline.height=256 pipeline.width=448 pipeline.num_frames=17 trainer.max_train_steps=10
 """
 
 import functools
@@ -397,14 +398,14 @@ def train_loop(config) -> float:
 
   mesh = mesh_from_config(config.device)
   checkpoint_dir = config.checkpoint.checkpoint_directory or ""
-  # The yml's `transformer` / `vae_config` blocks; a checkpoint's take precedence, as they fix the architecture.
+  # The yml's `transformer` / `autoencoder` blocks; a checkpoint's take precedence, as they fix the architecture.
   # Exclude runtime dtypes (set by `_wan_model_kwargs`) so `transformer_config` stays JSON-serializable for export.
   transformer_config = {
       k: v
       for k, v in model_init_config_for_wan(config.transformer.model_dump()).items()
       if k not in ("weights_dtype", "dtype")
   }
-  vae_config = dict(config.autoencoder.vae_config)
+  vae_config = config.autoencoder.model_dump()
   if checkpoint_dir:
     transformer_config = restore_config(checkpoint_dir, "transformer")
     vae_config = restore_config(checkpoint_dir, "vae") or vae_config  # e.g. an export of a from-scratch run
@@ -418,7 +419,7 @@ def train_loop(config) -> float:
   if latent_shape[1] != transformer_config.get("in_channels", latent_shape[1]):
     raise ValueError(
         f"The VAE makes {latent_shape[1]}-channel latents but the transformer takes in_channels="
-        f"{transformer_config['in_channels']}; check `vae_config` / `transformer_config`."
+        f"{transformer_config['in_channels']}; check `autoencoder` / `transformer` config."
     )
   batch_shards = math.prod(mesh.shape[axis] for axis in _BATCH_AXES)
   if batch == 0 or batch % batch_shards:

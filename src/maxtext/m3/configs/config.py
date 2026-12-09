@@ -46,15 +46,36 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
   return result
 
 
-def _set_nested(target: dict[str, Any], dotted_key: str, value: Any) -> None:
-  """Sets `dotted_key` (e.g. `trainer.optimizer.adam_b1`) inside nested dicts (deep-merging dict values)."""
+def _find_nested_paths(d: dict[str, Any], target_leaf: str, prefix: str = "") -> list[str]:
+  """Finds all dotted paths in nested dict `d` whose leaf key equals `target_leaf`."""
+  matches: list[str] = []
+  for k, v in d.items():
+    path = f"{prefix}.{k}" if prefix else k
+    if k == target_leaf:
+      matches.append(path)
+    if isinstance(v, dict):
+      matches.extend(_find_nested_paths(v, target_leaf, path))
+  return matches
+
+
+def _set_nested(target: dict[str, Any], dotted_key: str, value: Any, *, require_existing: bool = False) -> None:
+  """Sets `dotted_key` (e.g. `trainer.optimizer.adam_b1`) inside nested dicts (deep-merging dict values).
+
+  When `require_existing=True`, raises `ValueError` if `dotted_key` does not already exist in `target`.
+  """
   parts = dotted_key.split(".")
   curr = target
   for part in parts[:-1]:
     if part not in curr or not isinstance(curr[part], dict):
+      if require_existing:
+        raise ValueError(f"Unknown CLI override '{dotted_key}': not defined in YAML config.")
       curr[part] = {}
     curr = curr[part]
   leaf = parts[-1]
+  if require_existing and leaf not in curr:
+    suggestions = _find_nested_paths(target, leaf)
+    hint = f" Did you mean {', '.join(repr(s) for s in suggestions)}?" if suggestions else ""
+    raise ValueError(f"Unknown CLI override '{dotted_key}': not defined in YAML config.{hint}")
   if leaf in curr and isinstance(curr[leaf], dict) and isinstance(value, dict):
     curr[leaf] = _deep_merge(curr[leaf], value)
   else:
@@ -178,6 +199,7 @@ class CheckpointConfig(BaseModel):
   aot_cache_dir: str = ""
   unet_checkpoint: str = ""
   revision: str = ""
+  hf_access_token: str = ""
   lightning_from_pt: bool = True
   lightning_repo: str = ""
   lightning_ckpt: str = ""
@@ -354,13 +376,13 @@ class BaseConfig(BaseModel):
     return _iter_nested_models(self)
 
   def __getattr__(self, name: str) -> Any:
-    if self.__pydantic_extra__ and name in self.__pydantic_extra__:
-      return self.__pydantic_extra__[name]
     for sub in self._get_subconfigs():
       if name in type(sub).model_fields:
         return getattr(sub, name)
       if sub.__pydantic_extra__ and name in sub.__pydantic_extra__:
         return sub.__pydantic_extra__[name]
+    if self.__pydantic_extra__ and name in self.__pydantic_extra__:
+      return self.__pydantic_extra__[name]
     raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
   def __getitem__(self, key: str) -> Any:
@@ -416,11 +438,13 @@ class BaseConfig(BaseModel):
       for fname in type(sub).model_fields:
         val = getattr(sub, fname)
         if not isinstance(val, BaseModel):
-          d[fname] = val
+          d.setdefault(fname, val)
       if sub.__pydantic_extra__:
-        d.update(sub.__pydantic_extra__)
+        for k, v in sub.__pydantic_extra__.items():
+          d.setdefault(k, v)
     if self.__pydantic_extra__:
-      d.update(self.__pydantic_extra__)
+      for k, v in self.__pydantic_extra__.items():
+        d.setdefault(k, v)
     return d
 
   @classmethod
@@ -614,7 +638,7 @@ def process_config(
 
   if cli_overrides:
     for k, v in cli_overrides.items():
-      _set_nested(raw_dict, k, v)
+      _set_nested(raw_dict, k, v, require_existing=True)
   if kwargs:
     for k, v in kwargs.items():
       _set_nested(raw_dict, k, v)

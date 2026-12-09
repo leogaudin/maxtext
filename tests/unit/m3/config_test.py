@@ -293,6 +293,13 @@ class BaseConfigTest(unittest.TestCase):
     self.assertFalse(cfg.trainer.enable_profiler)
     self.assertEqual(cfg.pipeline.num_frames, 17)
 
+  def test_getattr_prefers_subconfig_over_top_level_extra(self):
+    cfg = config_lib.BaseConfig.from_dict({"trainer": {"learning_rate": 1e-4}, "learning_rate": 999.0})
+    self.assertEqual(cfg.learning_rate, 1e-4)
+    cfg.learning_rate = 2e-4
+    self.assertEqual(cfg.learning_rate, 2e-4)
+    self.assertEqual(cfg.trainer.learning_rate, 2e-4)
+
 
 class InitializeTest(unittest.TestCase):
   """End to end: nested Wan-style YAMLs + dotted overrides + deep-merged defaults."""
@@ -318,6 +325,8 @@ class InitializeTest(unittest.TestCase):
               "text_encoder": {
                   "text_encoder_logical_axis_rules": [["heads", ["data", "fsdp", "context", "tensor"]], ["embed", None]],
               },
+              "checkpoint": {"run_name": ""},
+              "trainer": {"optimizer": {"adam_b1": 0.9}},
           },
       )
       cfg = config_lib.initialize(

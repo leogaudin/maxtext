@@ -110,7 +110,7 @@ def _tiny_config(output_dir: str, cli_overrides: dict | None = None):
   return config_lib.initialize(
       ["", yml] + [f"{k}={v}" for k, v in args.items()],
       transformer=dict(_CONFIG),
-      autoencoder={"vae_config": {"z_dim": _CONFIG["in_channels"]}},
+      autoencoder={"z_dim": _CONFIG["in_channels"]},
   )
 
 
