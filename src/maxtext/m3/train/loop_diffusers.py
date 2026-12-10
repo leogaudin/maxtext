@@ -433,7 +433,7 @@ def train_loop(config) -> float:
         f"per_device_batch_size={config.trainer.per_device_batch_size} gives a global batch of {batch}, which does "
         f"not split over the {batch_shards} shards of mesh axes {_BATCH_AXES}."
     )
-  kwargs = model_init_config(transformer_cls, {**config.transformer.model_dump(), **transformer_config})
+  kwargs = model_init_config(transformer_cls, {**dict(config.transformer), **transformer_config})
   kwargs["dtype"] = config.transformer.activations_dtype
   kwargs["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
   kwargs["remat_policy"] = remat_policy(config.trainer.remat_policy)

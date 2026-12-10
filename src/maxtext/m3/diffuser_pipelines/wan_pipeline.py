@@ -263,7 +263,7 @@ def create_random_sharded_transformer(mesh: Mesh, config: DiffusionConfig, wan_c
   """
   from maxtext.checkpoint_conversion.to_maxtext_diffusers import model_init_config  # pylint: disable=import-outside-toplevel
 
-  wan_config = model_init_config(WanModel, {**config.transformer.model_dump(), **wan_config})
+  wan_config = model_init_config(WanModel, {**dict(config.transformer), **wan_config})
   wan_config["dtype"] = config.transformer.activations_dtype
   wan_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
   abstract = nnx.eval_shape(lambda: WanModel(**wan_config, rngs=nnx.Rngs(seed)))
@@ -299,7 +299,7 @@ def create_sharded_logical_transformer(
 
   # 1. Load config and params from the restored (or in-memory converted) checkpoint.
   checkpoint_state, wan_config = _restored_component(restored_checkpoint, subfolder, WanModel)
-  wan_config = model_init_config(WanModel, {**config.transformer.model_dump(), **wan_config})
+  wan_config = model_init_config(WanModel, {**dict(config.transformer), **wan_config})
   wan_config["dtype"] = config.transformer.activations_dtype
   wan_config["sharding"] = WanSharding.from_rules(config.device.logical_axis_rules, WAN_MESH_AXES)
 

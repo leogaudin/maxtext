@@ -231,7 +231,7 @@ class TrainLoopTest(absltest.TestCase):
     resumed_dir = self.create_tempdir().full_path
     resumed = _tiny_config(resumed_dir, {"checkpoint.checkpoint_directory": export_dir, "trainer.max_train_steps": 1})
     mesh = mesh_from_config(resumed.device)
-    kwargs = model_init_config(WanModel, {**resumed.transformer.model_dump(), **_CONFIG})
+    kwargs = model_init_config(WanModel, {**dict(resumed.transformer), **_CONFIG})
     kwargs["dtype"] = resumed.transformer.activations_dtype
     kwargs["sharding"] = WanSharding.from_rules(resumed.device.logical_axis_rules, WAN_MESH_AXES)
     with jax.set_mesh(mesh):
@@ -246,7 +246,7 @@ class TrainLoopTest(absltest.TestCase):
     bf16 = _tiny_config(
         resumed_dir, {"checkpoint.checkpoint_directory": export_dir, "transformer.weights_dtype": "bfloat16"}
     )
-    kwargs = model_init_config(WanModel, {**bf16.transformer.model_dump(), **_CONFIG})
+    kwargs = model_init_config(WanModel, {**dict(bf16.transformer), **_CONFIG})
     kwargs["dtype"] = bf16.transformer.activations_dtype
     kwargs["sharding"] = WanSharding.from_rules(bf16.device.logical_axis_rules, WAN_MESH_AXES)
     with jax.set_mesh(mesh):
