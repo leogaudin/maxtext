@@ -219,7 +219,7 @@ class TrainRLTest(unittest.TestCase):
     """
     # pylint: disable=protected-access,import-outside-toplevel
     try:
-      from tunix.rl import reward_manager
+      from tunix.rl.algo import reward_manager
       from tunix.rl.grpo.grpo_learner import GrpoConfig
     except ImportError:
       self.skipTest("tunix reward_manager is not available")
@@ -249,7 +249,7 @@ class TrainRLTest(unittest.TestCase):
     """
     # pylint: disable=protected-access,import-outside-toplevel
     try:
-      from tunix.rl import reward_manager
+      from tunix.rl.algo import reward_manager
       from tunix.rl.grpo.grpo_learner import GrpoConfig
     except ImportError:
       self.skipTest("tunix reward_manager is not available")
